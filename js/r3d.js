@@ -35,8 +35,11 @@
         [tag('R3DP'), 'P'], // padding (ring wrap)
         [tag('R3DA'), 'A'], // audio
         [tag('R3DM'), 'M'], // DSP memory snapshot (diagnostics)
+        [tag('R3DI'), 'I'], // button presses
         [tag('R3DE'), 'E'], // end of file
     ]);
+    const DELTA_TYPES = 'XYHQC'; // stored padded to 16 bytes; every other record is exactly `len` bytes
+    const FILE_INPUT = 2; // header flag: the recording has button presses
     const VIDEO_TYPES = 'FXYHQC';
 
     const MODE_NAMES = { 3: 'top screen', 4: 'both screens', 5: 'bottom screen' };
@@ -60,9 +63,11 @@
             isNew3ds: u8[16] !== 0,
             mode: u8[17],
             modeName: MODE_NAMES[u8[17]] || 'unknown',
-            fps: u8[18] || 30,
+            fps: (dv.getUint32(4, true) >= 3 && u8[18] > 0 && u8[18] <= 60) ? u8[18] : 30,
             flags: u8[19],
-            audioRate: dv.getUint32(20, true) / 1000, // Hz; 0 = no audio
+            hasInputs: (u8[19] & FILE_INPUT) !== 0,
+            audioRateMilli: dv.getUint32(4, true) >= 4 ? dv.getUint32(20, true) : 0, // mHz
+            audioRate: (dv.getUint32(4, true) >= 4 ? dv.getUint32(20, true) : 0) / 1000, // Hz; 0 = no audio
             startTimeMs: dv.getUint32(24, true) + dv.getUint32(28, true) * WRAP,
         };
     }
@@ -108,6 +113,7 @@
 
         const video = [[], []];
         const audio = [];
+        const inputs = [];
         const counts = {};
         const bytes = {};
         let end = null;
@@ -126,9 +132,15 @@
             const h = await reader.get(pos, 16);
             if (!h) break;
             const dv = new DataView(h.buffer, h.byteOffset, 16);
-            const type = TYPES.get(dv.getUint32(0, true));
-            if (!type) break; // a file that was cut off ends with whatever the SD card held
+            const magic = dv.getUint32(0, true);
+            const type = TYPES.get(magic);
             const len = dv.getUint32(4, true);
+            if (!type) {
+                // a record type newer than this reader is stepped over (r3d_skippable); anything else is where a
+                // file that was cut off ends, with whatever the SD card held
+                if ((magic & 0xffffff) === 0x443352 && (len & 15) === 0 && len <= (1 << 20) && pos + 16 + len <= size) { pos += 16 + len; continue; }
+                break;
+            }
             const rawT = dv.getUint32(8, true);
             const screenByte = h[12];
             const fmt = h[13];
@@ -149,21 +161,12 @@
                 break;
             }
 
-            let next;
-            if (type === 'P') {
-                // "skip len bytes": normally the payload after the 16-byte header. If that does not land on a
-                // record, fall back to len counting from the record's start, then to the next 16-byte boundary.
-                const cands = [pos + 16 + len, pos + len, (pos + 16 + len + 15) & ~15];
-                next = cands[0];
-                for (const c of cands) {
-                    const m = c + 4 <= size ? await reader.get(c, 4) : null;
-                    if (m && TYPES.has(new DataView(m.buffer, m.byteOffset, 4).getUint32(0, true))) { next = c; break; }
-                }
-                skippedPads++;
-            } else {
-                next = pos + 16 + len + ((16 - (len % 16)) % 16);
-                if (pos + 16 + len > size) break; // cut off in the middle of a payload
-            }
+            if (type === 'A' && (len < cols * 4 || len > 4096)) break; // not a real audio record: the end
+            if (type === 'I' && (len < cols * 8 || cols > 64 || (len & 15))) break;
+            // the padding record skips `len` bytes after its header; only the delta frames are stored padded
+            const next = pos + 16 + (DELTA_TYPES.includes(type) ? (len + 15) & ~15 : len);
+            if (pos + 16 + len > size) break; // cut off in the middle of a payload
+            if (type === 'P') skippedPads++;
 
             if (VIDEO_TYPES.includes(type)) {
                 const screen = screenByte & 0x3f;
@@ -177,6 +180,9 @@
                         len,
                     });
                 }
+            } else if (type === 'I') {
+                const pl = await reader.get(pos + 16, len);
+                if (pl) inputs.push({ off: pos + 16, t: unwrap(un.v, rawT), count: cols, payload: new Uint8Array(pl.buffer.slice(pl.byteOffset, pl.byteOffset + len)) });
             } else if (type === 'A') {
                 const n = cols; // stereo samples in this frame
                 if (n > 0 && len >= n * 4) {
@@ -206,9 +212,12 @@
         let lastT = 0;
         for (const s of video) if (s.length) lastT = Math.max(lastT, s[s.length - 1].t);
         if (audio.length) lastT = Math.max(lastT, audio[audio.length - 1].t);
+        let videoEndUs = 0;
+        for (const s of video) if (s.length) videoEndUs = Math.max(videoEndUs, s[s.length - 1].t);
+        const endUs = Math.max(videoEndUs, end ? end.timeUs + (end.timeUs < videoEndUs - WRAP / 2 ? WRAP : 0) : 0);
         const durationUs = end ? Math.max(end.timeUs, 0) + (end.timeUs < lastT - WRAP / 2 ? WRAP : 0) : lastT;
         if (onProgress) onProgress(1);
-        return { header, video, audio, end, truncated, counts, bytes, fileSize: size, durationUs: Math.max(durationUs, lastT), skippedPads };
+        return { header, video, audio, inputs, end, endUs, truncated, counts, bytes, fileSize: size, durationUs: Math.max(durationUs, lastT), skippedPads };
     }
 
     /* ----------------------------------------------------------------------------- RGB565 -> RGBA */
@@ -219,7 +228,7 @@
         LUT565 = new Uint32Array(65536);
         for (let v = 0; v < 65536; v++) {
             const r5 = v >> 11, g6 = (v >> 5) & 63, b5 = v & 31;
-            const r = (r5 << 3) | (r5 >> 2), g = (g6 << 2) | (g6 >> 4), b = (b5 << 3) | (b5 >> 2);
+            const r = Math.floor((r5 * 255) / 31), g = Math.floor((g6 * 255) / 63), b = Math.floor((b5 * 255) / 31); // as the recorder's own converter does it
             LUT565[v] = (0xff000000 | (b << 16) | (g << 8) | r) >>> 0; // R,G,B,A in memory on little-endian
         }
         return LUT565;
@@ -476,72 +485,197 @@
 
     /* ------------------------------------------------------------------------------------- audio */
 
-    const s16diff = (a, b) => (((a - b + 32768) & 0xffff) - 32768); // signed difference of two u16 counters
+    /*
+     * Sound, placed the way the recorder's own converter (tools/r3dconv/audio_place.h and audio_eq.h) does it, so
+     * the samples match the MP4 that the console makes: each 160-sample frame goes where its timestamp says,
+     * gaps become silence with soft edges, lost frames are filled in, and a gentle treble cut (-8 dB shelf at
+     * 4 kHz) takes the edge off the speaker mix. Silence is not stored in the file.
+     */
+    const AUDIO_BREAK_US = 30000;
+    const AUDIO_BEHIND_FRAMES = 2;
+    const AUDIO_BEHIND_HARSH_PCT = 70;
+    const AUDIO_AHEAD_FRAMES = 8;
+    const AUDIO_CONCEAL_MAX = 8;
+    const AUDIO_EDGE_FADE = 80;
+    const EQ_FREQ_HZ = 4000.0, EQ_GAIN_DB = -8.0, EQ_Q = 0.70710678;
+    const PI = 3.14159265358979323846;
+
+    function rint(y) { // C's lrint: halves go to the even neighbour
+        const r = Math.round(y);
+        return (r - y === 0.5 && (r & 1)) ? r - 1 : r;
+    }
+    const roundAway = (v) => Math.trunc(v < 0 ? v - 0.5 : v + 0.5);
+
+    class TrebleCut {
+        constructor(rateHz) {
+            const A = Math.pow(10.0, EQ_GAIN_DB / 40.0), w0 = 2.0 * PI * EQ_FREQ_HZ / rateHz;
+            const c = Math.cos(w0), alpha = Math.sin(w0) / (2.0 * EQ_Q), sa = 2.0 * Math.sqrt(A) * alpha;
+            const a0 = (A + 1) - (A - 1) * c + sa;
+            this.b0 = A * ((A + 1) + (A - 1) * c + sa) / a0;
+            this.b1 = -2.0 * A * ((A - 1) + (A + 1) * c) / a0;
+            this.b2 = A * ((A + 1) + (A - 1) * c - sa) / a0;
+            this.a1 = 2.0 * ((A - 1) - (A + 1) * c) / a0;
+            this.a2 = ((A + 1) - (A - 1) * c - sa) / a0;
+            this.z1 = [0, 0];
+            this.z2 = [0, 0];
+        }
+        run(s) { // Int16Array, stereo interleaved, in place
+            const { b0, b1, b2, a1, a2, z1, z2 } = this;
+            for (let i = 0; i < s.length; i += 2) {
+                for (let ch = 0; ch < 2; ch++) {
+                    const x = s[i + ch];
+                    let y = b0 * x + z1[ch];
+                    z1[ch] = b1 * x - a1 * y + z2[ch];
+                    z2[ch] = b2 * x - a2 * y;
+                    y = y > 32767.0 ? 32767.0 : y < -32768.0 ? -32768.0 : y;
+                    s[i + ch] = rint(y);
+                }
+            }
+        }
+    }
+
+    class Placer {
+        constructor(rateMilliHz) {
+            this.rate = BigInt(rateMilliHz);
+            this.out = 0n; // samples placed so far
+            this.lastUs = 0;
+            this.started = false;
+            this.catchingUp = false;
+            this.conceal = 0;
+        }
+        due(timeUs) { return BigInt(Math.round(timeUs)) * this.rate / 1000000000n; }
+        /** Samples of silence to put before this frame, or -1 to drop it; `conceal` = frames to fill in. */
+        place(timeUs, frameSamples, harshJoin) {
+            const due = this.due(timeUs);
+            const n = BigInt(frameSamples);
+            const ahead = n * BigInt(AUDIO_AHEAD_FRAMES);
+            const runStart = !this.started || timeUs - this.lastUs > AUDIO_BREAK_US;
+            this.started = true;
+            this.lastUs = timeUs;
+            this.conceal = 0;
+            let silence = 0n;
+            if (runStart || this.catchingUp) {
+                if (due > this.out) silence = due - this.out;
+                else if (this.out > due + ahead) { this.catchingUp = true; return -1; }
+                this.catchingUp = false;
+            } else if (this.out > due + ahead) {
+                return -1;
+            } else {
+                while (this.conceal < AUDIO_CONCEAL_MAX &&
+                    (due > this.out + n * BigInt(AUDIO_BEHIND_FRAMES + this.conceal) ||
+                    (harshJoin && due * 100n > (this.out + n * BigInt(this.conceal)) * 100n + n * BigInt(AUDIO_BEHIND_HARSH_PCT)))) {
+                    this.conceal++;
+                }
+            }
+            this.out += silence + n * BigInt(this.conceal) + n;
+            return Number(silence);
+        }
+        padTo(timeUs) {
+            const due = this.due(timeUs);
+            return due > this.out ? Number(due - this.out) : 0;
+        }
+    }
+
+    const iabs = (v) => (v < 0 ? -v : v);
+
+    /** Does the join between two frames click? Then a frame that arrived late is smoothed in. */
+    function joinHarsh(prev, next, n) {
+        let inner = 0;
+        for (let k = 1; k < n; k++) inner += iabs(next[2 * k] - next[2 * k - 2]) + iabs(next[2 * k + 1] - next[2 * k - 1]);
+        const avg = inner / (2.0 * (n - 1)) + 1.0;
+        let err = 0;
+        for (let ch = 0; ch < 2; ch++) {
+            const p1 = prev[2 * (n - 1) + ch], p2 = prev[2 * (n - 2) + ch];
+            const c0 = next[ch], c1 = next[2 + ch];
+            err += iabs(c0 - (2 * p1 - p2)) + iabs(p1 - (2 * c0 - c1));
+        }
+        return err / 4.0 / avg > 4.0;
+    }
+
+    function pingpong(i, n) {
+        const q = i % (2 * n);
+        return q < n ? n - 1 - q : q - n;
+    }
+
+    function concealFill(prev, next, n, frames) {
+        const len = n * frames;
+        const out = new Int16Array(len * 2);
+        for (let j = 0; j < len; j++) {
+            const w = 0.5 - 0.5 * Math.cos(PI * (j + 0.5) / len);
+            const a = pingpong(j, n), b = n - 1 - pingpong(len - 1 - j, n);
+            for (let ch = 0; ch < 2; ch++) out[2 * j + ch] = roundAway((1.0 - w) * prev[2 * a + ch] + w * next[2 * b + ch]);
+        }
+        return out;
+    }
+
+    function fadeOutTail(prev, n, silence) {
+        const len = silence < n ? silence : n;
+        const out = new Int16Array(len * 2);
+        for (let j = 0; j < len; j++) {
+            const w = 0.5 + 0.5 * Math.cos(PI * (j + 0.5) / len);
+            const a = pingpong(j, n);
+            for (let ch = 0; ch < 2; ch++) out[2 * j + ch] = roundAway(w * prev[2 * a + ch]);
+        }
+        return out;
+    }
+
+    function fadeIn(frame, n) {
+        const len = n < AUDIO_EDGE_FADE ? n : AUDIO_EDGE_FADE;
+        for (let j = 0; j < len; j++) {
+            const w = 0.5 - 0.5 * Math.cos(PI * (j + 0.5) / len);
+            for (let ch = 0; ch < 2; ch++) frame[2 * j + ch] = roundAway(w * frame[2 * j + ch]);
+        }
+    }
 
     /**
-     * Places the audio frames on a continuous timeline and returns interleaved stereo Int16 samples at the
-     * recording's native rate. Silence is not stored in the file, so gaps become silence.
-     *
-     * Every frame carries its DSP region's frame counter, which counts one per 160-sample frame, so a frame's
-     * position is exact and independent of when the recorder happened to poll it. Two frames read in one poll
-     * share a timestamp and may be stored in the wrong order; the counters put them right. The timestamps only
-     * anchor the start and re-anchor after a break (a restarted DSP, a long pause).
+     * Places the audio frames on one continuous timeline and returns interleaved stereo Int16 samples at the
+     * recording's native rate, sample 0 = time 0 of the recording.
+     * @param {object[]} frames  scan().audio
+     * @param {number} rateMilli sample rate in mHz (header.audioRateMilli)
+     * @param {number} endUs     recording length; the end is padded with silence up to it
+     * @param {{eq?:boolean}} opts eq: the console's treble cut (default on)
      */
-    function buildAudioTimeline(frames, rate, durationUs) {
-        if (!frames.length || !rate) return { pcm: new Int16Array(0), samples: 0, reordered: 0, resyncs: 0, gaps: 0 };
-
-        // 1. put frames that were read in the same poll into counter order
-        const ordered = [];
-        let reordered = 0;
-        for (let i = 0; i < frames.length;) {
-            let j = i + 1;
-            while (j < frames.length && frames[j].t - frames[i].t <= 1000) j++;
-            const group = frames.slice(i, j);
-            if (group.length > 1 && group.every((f) => f.counter >= 0)) {
-                const before = group.slice();
-                group.sort((a, b) => s16diff(a.counter, b.counter));
-                if (group.some((f, k) => f !== before[k])) reordered++;
+    function buildAudio(frames, rateMilli, endUs, opts) {
+        const eq = opts && opts.eq === false ? null : new TrebleCut(rateMilli / 1000);
+        const parts = [];
+        let total = 0;
+        const out = (s) => { if (eq) eq.run(s); parts.push(s); total += s.length / 2; };
+        const silence = (n) => {
+            while (n > 0) { // zeros too: the filter's tail carries on into the silence
+                const k = n > 1024 ? 1024 : n;
+                out(new Int16Array(k * 2));
+                n -= k;
             }
-            for (const f of group) ordered.push(f);
-            i = j;
-        }
-
-        // 2. positions in samples
-        const tol = Math.round(rate * 0.1); // 100 ms of disagreement between counters and clock = a break
-        const pos = new Array(ordered.length);
-        let base = 0, resyncs = 0, gaps = 0;
-        let prev = null, prevPos = 0, cu = 0;
-        for (let k = 0; k < ordered.length; k++) {
-            const f = ordered[k];
-            const byTime = Math.max(0, Math.round((f.t * rate) / 1e6) - f.n); // frames are seen just after they were made
-            let p;
-            if (f.counter >= 0 && prev && prev.counter >= 0) {
-                const d = s16diff(f.counter, prev.counter);
-                if (d <= 0) { pos[k] = -1; continue; } // a duplicate (or the DSP counter went backwards): drop it
-                cu += d;
-                p = base + cu * f.n;
-                if (Math.abs(p - byTime) > tol) { base += byTime - p; p = byTime; resyncs++; }
-                if (d > 1) gaps++;
-            } else if (f.counter >= 0) { // first frame
-                cu = 0;
-                base = byTime;
-                p = byTime;
-            } else { // no counter in this file: continue the previous frame, or follow the clock after a break
-                const cont = prev ? prevPos + prev.n : byTime;
-                p = Math.abs(cont - byTime) <= tol ? cont : byTime;
-                if (p !== cont) resyncs++;
+        };
+        const placer = new Placer(rateMilli);
+        let last = null, dropped = 0, concealed = 0;
+        for (const f of frames) {
+            if (f.n !== 160) continue;
+            const pcm = f.pcm;
+            const harsh = last !== null && joinHarsh(last, pcm, 160);
+            const gap = placer.place(f.t, 160, harsh);
+            if (gap < 0) { dropped++; continue; }
+            let used = 0;
+            if (gap > 0 && last !== null) {
+                const fade = fadeOutTail(last, 160, gap);
+                used = fade.length / 2;
+                out(fade);
             }
-            pos[k] = p;
-            prev = f;
-            prevPos = p;
+            silence(gap - used);
+            if (placer.conceal) {
+                concealed += placer.conceal;
+                out(concealFill(last !== null ? last : pcm, pcm, 160, placer.conceal));
+            }
+            const frame = pcm.slice(); // pcm stays as recorded for the next join and fill
+            if (gap > 0) fadeIn(frame, 160);
+            out(frame);
+            last = pcm;
         }
-
-        // 3. lay them down
-        let total = Math.ceil((durationUs * rate) / 1e6);
-        for (let k = 0; k < ordered.length; k++) if (pos[k] >= 0) total = Math.max(total, pos[k] + ordered[k].n);
+        silence(placer.padTo(endUs));
         const pcm = new Int16Array(total * 2);
-        for (let k = 0; k < ordered.length; k++) if (pos[k] >= 0) pcm.set(ordered[k].pcm, pos[k] * 2);
-        return { pcm, samples: total, reordered, resyncs, gaps };
+        let o = 0;
+        for (const p of parts) { pcm.set(p, o); o += p.length; }
+        return { pcm, samples: total, dropped, concealed };
     }
 
     /** Windowed-sinc resampler (Blackman window, 16 taps each side). Returns planar Float32 channels. */
@@ -621,7 +755,7 @@
         parseHeader, scan, WindowReader, readPayload,
         ScreenDecoder, frameToRGBA, lut565,
         xr32Decode, xrleDecode, q565Decode, c420Decode, huffDecode,
-        buildAudioTimeline, resampleStereo,
+        buildAudio, resampleStereo,
         blobSource, bufferSource,
     };
 });

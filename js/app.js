@@ -12,7 +12,8 @@
         blkActions: $('blkActions'), blkProgress: $('blkProgress'), blkResult: $('blkResult'), blkError: $('blkError'),
         fileName: $('fileName'), fileMeta: $('fileMeta'),
         fLength: $('fLength'), fDate: $('fDate'), fConsole: $('fConsole'), fScreens: $('fScreens'), fFps: $('fFps'), fSound: $('fSound'),
-        sound: $('sound'), soundHelp: $('soundHelp'), estimate: $('estimate'),
+        soundHelp: $('soundHelp'), qualityHelp: $('qualityHelp'), inputsHelp: $('inputsHelp'), estimate: $('estimate'),
+        trim: $('trim'), trimStart: $('trimStart'), trimEnd: $('trimEnd'), trimGo: $('trimGo'), trimRange: $('trimRange'),
         convert: $('convertBtn'), cancel: $('cancelBtn'), cancelRow: $('cancelRow'),
         progLabel: $('progLabel'), progText: $('progText'), meter: $('meter'), meterFill: $('meterFill'),
         video: $('video'), dl: $('dl'), again: $('againBtn'), resultStats: $('resultStats'), errText: $('errText'),
@@ -24,7 +25,8 @@
     const ctx = [els.topCanvas.getContext('2d'), els.botCanvas.getContext('2d')];
     const canvases = [els.topCanvas, els.botCanvas];
 
-    const state = { file: null, info: null, sum: null, player: null, busy: false, cancel: false, url: null, support: null, drawnRev: [-1, -1] };
+    const state = { file: null, info: null, sum: null, player: null, busy: false, cancel: false, url: null, support: null, drawnRev: [-1, -1], trim: null, lastOpts: null };
+    const SAVED = 'r3d-converter-options';
 
     /* ------------------------------------------------------------------------------------ small helpers */
 
@@ -245,13 +247,15 @@
         // which screens can be exported
         const radios = document.querySelectorAll('input[name="layout"]');
         radios.forEach((r) => {
-            const both = r.value === 'both';
-            const ok = both ? sum.hasTop && sum.hasBottom : r.value === 'top' ? sum.hasTop : sum.hasBottom;
+            const ok = r.value === 'auto' ? true : r.value === 'top' ? sum.hasTop : r.value === 'bottom' ? sum.hasBottom : sum.hasTop && sum.hasBottom;
             r.disabled = !ok;
-            r.checked = false;
         });
-        const first = [...radios].find((r) => !r.disabled);
-        if (first) first.checked = true;
+        // buttons: only recordings from 3DS Recorder 1.6.0 on (and with Record Buttons on) have them
+        document.querySelectorAll('input[name="inputs"]').forEach((r) => { if (r.value === '1') r.disabled = !sum.hasInputs; });
+        els.inputsHelp.textContent = sum.hasInputs
+            ? 'Shows the buttons being pressed, beside the bottom screen or in a corner.'
+            : 'This recording has no button presses: it was made before 3DS Recorder 1.6.0, or with Record Buttons off.';
+        restoreOptions();
 
         fillCodecTable();
         updateSupportUi();
@@ -290,8 +294,33 @@
         els.xbar.hidden = els.xbarHelp.hidden = false;
     }
 
+    const QUALITY_HELP = {
+        normal: 'A good picture at a size that is easy to send.',
+        high: 'A higher bit rate for YouTube, which re-encodes what it gets: more in, better out. 3× makes 1440p, which YouTube streams in better quality.',
+        edit: 'Every frame is a key frame, at a high bit rate, for DaVinci Resolve and other editors. The file is much bigger.',
+        discord: 'Under 10 MB, the size Discord takes without Nitro. The sound drops to 96 kbit/s.',
+    };
+
     function readOpts() {
-        return { layout: checked('layout'), scale: +checked('scale'), quality: checked('quality'), sound: els.sound.checked && !els.sound.disabled };
+        return {
+            layout: checked('layout'), scale: +checked('scale'), quality: checked('quality'),
+            inputs: checked('inputs') === '1', sound: checked('sound'), trim: null,
+        };
+    }
+
+    /** The choices are remembered in this browser (storage may be off: then the defaults). */
+    function saveOptions() {
+        try { localStorage.setItem(SAVED, JSON.stringify({ layout: checked('layout'), scale: checked('scale'), quality: checked('quality'), inputs: checked('inputs'), sound: checked('sound') })); } catch (e) { /* not kept */ }
+    }
+    function restoreOptions() {
+        let saved = {};
+        try { saved = JSON.parse(localStorage.getItem(SAVED) || '{}') || {}; } catch (e) { /* defaults */ }
+        for (const name of ['layout', 'scale', 'quality', 'inputs', 'sound']) {
+            const radios = [...document.querySelectorAll(`input[name="${name}"]`)];
+            const want = radios.find((r) => r.value === String(saved[name]) && !r.disabled);
+            const pick = want || radios.find((r) => r.defaultChecked && !r.disabled) || radios.find((r) => !r.disabled);
+            if (pick) pick.checked = true;
+        }
     }
 
     /** What this browser can encode, applied to the options and notes. */
@@ -306,12 +335,12 @@
         els.convert.disabled = !!(sup && !sup.video);
 
         const canSound = sum.hasAudio && !(sup && !sup.audio);
-        els.sound.disabled = !canSound;
-        if (!canSound) els.sound.checked = false;
-        els.soundHelp.hidden = canSound;
+        document.querySelectorAll('input[name="sound"]').forEach((r) => { r.disabled = !canSound && r.value !== 'off'; });
+        if (!canSound) document.querySelector('input[name="sound"][value="off"]').checked = true;
         if (!sum.hasAudio) els.soundHelp.textContent = 'This recording has no sound.';
         else if (sup && !sup.audio) els.soundHelp.textContent = 'This browser cannot encode sound, so the MP4 will be silent.';
-        if (canSound && sup && sup.audio === 'Opus') {
+        else els.soundHelp.textContent = "Like the console takes the edge off the treble, the way the app's own MP4s sound. As recorded leaves it as the 3DS mixed it.";
+        if (canSound && sup && sup.audio === 'Opus' && checked('sound') !== 'off') {
             notes.push({ text: 'This browser cannot encode AAC, so the sound will be saved as Opus. Most modern players handle it, but a few older ones will play the video without sound.' });
         }
         if (sup && sup.video && sup.video !== 'H.264') {
@@ -330,21 +359,26 @@
         const o = readOpts();
         const lay = C.layoutSize(state.info, o.layout);
         const w = lay.w * o.scale, h = lay.h * o.scale;
-        const fps = state.sum.fps;
-        const vbr = C.targetBitrate(lay.w, lay.h, fps, o.quality, o.scale);
+        const seconds = state.sum.seconds;
+        const vbr = C.targetBitrate(lay.w, lay.h, o.quality, o.scale, seconds);
         const sup = state.support;
-        const abr = o.sound ? (sup && sup.audio === 'Opus' ? 128000 : 160000) : 0;
-        const bytes = ((vbr + abr) * state.sum.seconds) / 8;
-        const fmt = sup ? (sup.video ? sup.video + (o.sound && sup.audio ? ' + ' + sup.audio : '') : 'no encoder') : 'MP4';
+        const hasSound = o.sound !== 'off' && state.sum.hasAudio;
+        const abr = hasSound ? (o.quality === 'discord' ? 96000 : sup && sup.audio === 'Opus' ? 128000 : 160000) : 0;
+        const bytes = ((vbr + abr) * seconds) / 8;
+        const fmt = sup ? (sup.video ? sup.video + (hasSound && sup.audio ? ' + ' + sup.audio : '') : 'no encoder') : 'MP4';
         els.estimate.innerHTML = '';
         const s = document.createElement('span');
         s.textContent = `${w} × ${h}, ${fmt}, `;
         const b = document.createElement('strong');
-        b.textContent = 'about ' + C.formatBytes(Math.max(bytes, 1)).replace(/^0 /, '1 ');
+        b.textContent = 'up to about ' + C.formatBytes(Math.max(bytes, 1)).replace(/^0 /, '1 ');
         els.estimate.append(s, b);
+        els.qualityHelp.textContent = QUALITY_HELP[o.quality];
+        if (o.quality === 'discord' && C.discordRate(seconds) < C.DISCORD_MIN) {
+            els.qualityHelp.textContent += ' This is too long for 10 MB, so the picture will be blurry. Convert it, then cut a shorter part.';
+        }
     }
 
-    els.blkOptions.addEventListener('change', updateEstimate);
+    els.blkOptions.addEventListener('change', () => { saveOptions(); updateSupportUi(); });
 
     /* ------------------------------------------------------------------------------------------ convert */
 
@@ -354,12 +388,15 @@
         els.video.load();
     }
 
-    async function startConvert() {
+    async function startConvert(trim) {
         if (state.busy || !state.player) return;
         state.busy = true;
         state.cancel = false;
         clearResult();
         const opts = readOpts();
+        opts.trim = trim || null;
+        state.trim = opts.trim;
+        state.lastOpts = opts;
         const t0 = performance.now();
         els.cancelRow.hidden = false;
         setMeter(0, 'Starting', '0%');
@@ -376,7 +413,8 @@
         } catch (e) {
             if (e && e.name === 'AbortError') {
                 toast('Cancelled');
-                setState('ready');
+                state.trim = null;
+                setState(state.trim && state.url ? 'done' : 'ready');
                 led(null);
             } else {
                 fail('The conversion stopped: ' + (e && e.message ? e.message : e));
@@ -396,16 +434,48 @@
         const secs = ((performance.now() - t0) / 1000).toFixed(1);
         const parts = [];
         parts.push(`<strong>${C.formatBytes(result.blob.size)}</strong> from a ${C.formatBytes(state.file.size)} recording (${smaller}% smaller).`);
-        parts.push(`${result.width} × ${result.height}, ${result.video}${result.audio ? ' + ' + result.audio : ', no sound'}, ${result.fps} fps. Took ${secs} s.`);
+        parts.push(`${result.width} × ${result.height}, ${result.video}${result.audio ? ' + ' + result.audio : ', no sound'}, up to ${result.fps} fps. Took ${secs} s.`);
+        if (state.trim) parts.push(`Part ${C.formatDuration(state.trim.from)} to ${C.formatDuration(state.trim.to)} of the recording.`);
         els.resultStats.innerHTML = parts.join('<br>');
         const notes = [];
         if (result.decodeErrors) notes.push({ bad: true, text: `${result.decodeErrors} frame${result.decodeErrors === 1 ? ' was' : 's were'} damaged in the recording and could not be decoded; those moments may show an old picture.` });
         if (result.soundSkipped) notes.push({ text: 'The MP4 has no sound because this browser cannot encode it.' });
+        if (result.inputsMissing) notes.push({ text: 'This recording has no button presses, so there is nothing to show.' });
+        if (result.discordBlurry) notes.push({ text: 'This is too long to fit in 10 MB without going blurry. Cut a shorter part below for a sharper one.' });
+        else if (result.overLimit) notes.push({ bad: true, text: `Still over 10 MB (${C.formatBytes(result.blob.size)}) after squeezing it. Cut a shorter part below.` });
+        else if (result.squeezed) notes.push({ text: 'The first try came out over 10 MB, so it was made again at a lower bit rate.' });
         setNotes(notes);
         setState('done');
         els.blkNotes.hidden = !notes.length;
         led('done');
+        trimReset();
     }
+
+    /* ------------------------------------------------------------------------------------------- trim */
+
+    // Cutting a part: play the video, mark the start and the end, make it again from the recording. The times are the
+    // recording's (the video on the page may be a part already).
+    let tA = 0, tB = 0;
+    const trimBase = () => (state.trim ? state.trim.from : 0);
+    function trimShow() {
+        const base = trimBase();
+        const end = tB || base + (els.video.duration || 0);
+        els.trimRange.textContent = C.formatDuration(tA) + ' – ' + C.formatDuration(end);
+        const unchanged = state.trim ? tA === state.trim.from && end === state.trim.to : tA === 0 && !tB;
+        els.trimGo.disabled = !(end > tA + 0.2) || unchanged;
+    }
+    function trimReset() {
+        tA = trimBase();
+        tB = state.trim ? state.trim.to : 0;
+        trimShow();
+    }
+    els.video.addEventListener('loadedmetadata', trimShow);
+    els.trimStart.addEventListener('click', () => { tA = trimBase() + els.video.currentTime; if (tB && tB <= tA) tB = 0; trimShow(); });
+    els.trimEnd.addEventListener('click', () => { const e = trimBase() + els.video.currentTime; if (e > tA + 0.2) tB = e; trimShow(); });
+    els.trimGo.addEventListener('click', () => {
+        const to = tB || trimBase() + els.video.duration;
+        startConvert({ from: tA, to });
+    });
 
     /* ----------------------------------------------------------------------------------------- wiring */
 
@@ -423,9 +493,9 @@
         els.input.value = '';
         if (f) openFile(f);
     });
-    els.convert.addEventListener('click', startConvert);
+    els.convert.addEventListener('click', () => startConvert(null));
     els.cancel.addEventListener('click', () => { state.cancel = true; els.cancel.disabled = true; setTimeout(() => { els.cancel.disabled = false; }, 800); });
-    els.again.addEventListener('click', () => { setState('ready'); els.blkNotes.hidden = !els.blkNotes.children.length; updateSupportUi(); });
+    els.again.addEventListener('click', () => { state.trim = null; setState('ready'); els.blkNotes.hidden = !els.blkNotes.children.length; updateSupportUi(); });
 
     // drop a file anywhere
     let dragDepth = 0;

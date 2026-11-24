@@ -428,3 +428,10 @@ footer p { margin: 0; max-width: 52em; }
     .meter i::after, .tap { animation: none; }
     * { transition-duration: 0.01ms !important; }
 }
+
+.trim { margin: 22px 0 18px; padding-top: 18px; border-top: 2px dashed var(--line); }
+.trim h3 { margin: 0 0 6px; font-size: 1.1rem; }
+.trim-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 12px 0; }
+.trim-row .key { flex: 1 1 120px; }
+.trim-range { font-variant-numeric: tabular-nums; font-weight: 700; color: var(--ink-2); white-space: nowrap; }
+.trim .actions button:disabled { opacity: 0.45; cursor: not-allowed; }

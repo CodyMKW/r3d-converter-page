@@ -9,8 +9,22 @@ Everything runs in the browser. The file is never uploaded anywhere.
 
 1. Copy the `.r3d` file from your 3DS SD card.
 2. Open the page, then choose the file or drop it anywhere on the page.
-3. Pick a layout, size and quality, then press Convert.
-4. Download the MP4.
+3. Pick the options, then press Convert.
+4. Download the MP4. To keep only a part, play it, mark the start and the end, and press Make this part.
+
+## Options
+
+These follow the page that 3DS Recorder serves itself, so the MP4s come out the way the app's own do.
+
+| Option | Choices |
+| --- | --- |
+| Screens | As recorded, Top, Bottom, Side by side |
+| Size | 1×, 2×, 3× (sharp pixels, no smoothing) |
+| Made for | Sharing, YouTube (higher bit rate), Editing (every frame a key frame), Discord (under 10 MB) |
+| Buttons | Draws the buttons being pressed (recordings from 3DS Recorder 1.6.0 on, with Record Buttons on) |
+| Sound | Like the console (treble cut), As recorded, None |
+
+Like the app's own MP4s, the video has a frame only when the picture changed, stamped with the time it changed, so the frame rate varies up to the recording's. The sound is placed the same way too. The frame times, pixels and sound were checked sample for sample against the web converter in the 3DS Recorder repo (`web/r3d.js`).
 
 ## Browser support
 
@@ -29,8 +43,9 @@ Opening `index.html` straight from disk will not work, because WebCodecs needs a
 
 ## Layout
 
-- `js/r3d.js` parses the format and decodes all six video codecs plus audio (works in browsers and Node).
-- `js/convert.js` composes frames, resamples audio and encodes the MP4.
+- `js/r3d.js` parses the format, decodes all six video codecs and places the sound (works in browsers and Node).
+- `js/inputs.js` draws the button-press overlay.
+- `js/convert.js` plans the frames, lays out the screens, resamples audio and encodes the MP4.
 - `js/app.js` is the page logic.
 - `vendor/` holds mp4-muxer. `fonts/` holds the self-hosted typeface.
 

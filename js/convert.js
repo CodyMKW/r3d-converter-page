@@ -10,6 +10,7 @@
 (function (root) {
     'use strict';
     const R3D = root.R3D;
+    const INPUTS = root.R3DInputs || null; // inputs.js: the button-press overlay
     const ROWS = R3D.ROWS;
 
     const CODEC_INFO = {
@@ -47,6 +48,9 @@
             hasTop: info.video[0].length > 0,
             hasBottom: info.video[1].length > 0,
             hasAudio: info.audio.length > 0 && h.audioRate > 0,
+            hasInputs: !!(info.inputs && info.inputs.length),
+            headerInputs: !!h.hasInputs,
+            endUs: info.endUs,
             audioSeconds,
             codecs,
             audioBytes: bytes.A || 0,
@@ -114,6 +118,16 @@
                 }
             }
         }
+        /** Decodes every record that comes before file position `limit` (what the recorder had seen at that point). */
+        async advanceToOff(limit) {
+            for (let s = 0; s < 2; s++) {
+                const list = this.info.video[s];
+                while (this.ptr[s] < list.length && list[this.ptr[s]].off < limit) {
+                    await this._decode(s, this.ptr[s]);
+                    this.ptr[s]++;
+                }
+            }
+        }
         /** Jumps to time t, decoding from the nearest key frame (or just onward if that is cheaper). */
         async seek(t) {
             for (let s = 0; s < 2; s++) {
@@ -164,29 +178,56 @@
         return c;
     }
 
-    const QUALITY_BPP = { small: 0.12, balanced: 0.25, high: 0.5 };
-    const SCALE_BITRATE = [0, 1, 1.6, 2.2];
+    // Bits per second for a 400 x 480 picture at 1x / 2x / 3x. Upscaled pixels are flat blocks, so they need far
+    // less than scale^2 times the bits. (The numbers are the recorder's own page's.)
+    const SCALE_BITRATE = [0, 3500000, 8000000, 12000000];
+    // sharing, YouTube (it re-encodes what it gets: more in, better out), editing (every frame a key frame), Discord
+    const QUALITY = { normal: 1, high: 1.75, edit: 4, discord: 1 };
+    const DISCORD_BYTES = 10 * 1000 * 1000; // what Discord takes without Nitro
+    const DISCORD_AUDIO = 96000;
+    const DISCORD_MIN = 250000;
 
-    /** Which screens a layout uses and how big the picture is at 1x (top above bottom, bottom centred). */
+    /**
+     * Which screens a layout uses, how big the picture is at 1x and where each screen sits in it.
+     * auto: as recorded (top above bottom, the bottom one centred); top / bottom: one screen; side: next to each other.
+     */
     function layoutSize(info, layout) {
         const v = info.video;
-        const want = layout === 'top' ? [0] : layout === 'bottom' ? [1] : [0, 1];
-        let screens = want.filter((s) => v[s].length > 0);
-        if (!screens.length) screens = [0, 1].filter((s) => v[s].length > 0);
-        let w = 0;
-        for (const s of screens) w = Math.max(w, v[s][0].cols);
-        return { screens, w, h: ROWS * screens.length };
+        const hasTop = v[0].length > 0, hasBottom = v[1].length > 0;
+        const topW = hasTop ? v[0][0].cols : 400, botW = hasBottom ? v[1][0].cols : 320;
+        let w, h, place = {};
+        if (layout === 'top' && hasTop) { w = topW; h = ROWS; place[0] = { x: 0, y: 0 }; }
+        else if (layout === 'bottom' && hasBottom) { w = botW; h = ROWS; place[1] = { x: 0, y: 0 }; }
+        else if (layout === 'side' && hasTop && hasBottom) { w = topW + botW; h = ROWS; place[0] = { x: 0, y: 0 }; place[1] = { x: topW, y: 0 }; }
+        else {
+            w = Math.max(topW, botW);
+            if (hasTop && hasBottom) { h = ROWS * 2; place[0] = { x: 0, y: 0 }; place[1] = { x: Math.floor((w - botW) / 2), y: ROWS }; }
+            else if (hasTop) { h = ROWS; place[0] = { x: 0, y: 0 }; }
+            else { h = ROWS; place[1] = { x: Math.floor((w - botW) / 2), y: 0 }; }
+        }
+        const screens = [0, 1].filter((s) => place[s]);
+        return { screens, w, h, place };
     }
 
-    /** Video bits per second for a picture size, quality and scale. */
-    function targetBitrate(w, h, fps, quality, scale) {
-        return Math.max(500000, Math.round(w * h * fps * (QUALITY_BPP[quality] || 0.25) * (SCALE_BITRATE[scale] || 1)));
+    /** Discord: the bit rate that keeps the whole file under 10 MB for this length (with a margin for the encoder's swings). */
+    const discordRate = (seconds) => Math.floor((DISCORD_BYTES * 8 * 0.85) / Math.max(1, seconds) - DISCORD_AUDIO);
+
+    /** Video bits per second for a picture size, purpose and scale. `seconds` matters for Discord only. */
+    function targetBitrate(w, h, quality, scale, seconds) {
+        const base = (SCALE_BITRATE[scale] || SCALE_BITRATE[1]) * (w * h) / (400 * 480);
+        const rate = Math.round(Math.max(1500000, base) * (QUALITY[quality] || 1));
+        if (quality === 'discord') return Math.max(DISCORD_MIN, Math.min(rate, discordRate(seconds || 0)));
+        return rate;
     }
 
-    /** Lays the chosen screens out (top above bottom, bottom centred) and scales with sharp pixels. */
+    /**
+     * Lays the chosen screens out and scales them with sharp pixels (no smoothing: players smooth a small video when
+     * they stretch it). The button overlay is drawn last, at the final size.
+     */
     class Composer {
-        constructor(player, layout, scale) {
+        constructor(player, layout, scale, overlay) {
             const lay = layoutSize(player.info, layout);
+            this.lay = lay;
             this.screens = lay.screens;
             this.scale = scale;
             this.w = lay.w;
@@ -197,7 +238,7 @@
             this.baseCtx = this.base.getContext('2d', { alpha: false });
             this.baseCtx.fillStyle = '#000';
             this.baseCtx.fillRect(0, 0, this.w, this.h);
-            if (scale > 1) {
+            if (scale > 1 || overlay) {
                 this.out = makeCanvas(this.outW, this.outH);
                 this.outCtx = this.out.getContext('2d', { alpha: false });
                 this.outCtx.imageSmoothingEnabled = false;
@@ -205,51 +246,76 @@
                 this.out = this.base;
             }
             this.seen = [-1, -1];
+            this.patchKey = null;
         }
-        /** Draws screens whose image changed since the last call. */
-        draw(player) {
+        /** Where the screens are, for the overlay: { outW, outH, topX, topY, botX, botY } (x < 0: not shown). */
+        screensDesc() {
+            const t = this.lay.place[0], b = this.lay.place[1];
+            return { outW: this.w, outH: this.h, topX: t ? t.x : -1, topY: t ? t.y : -1, botX: b ? b.x : -1, botY: b ? b.y : -1 };
+        }
+        /** Draws what changed: screens whose image changed, or a new overlay (`patches`, with a key that names it). */
+        draw(player, patches, patchKey) {
             let any = false;
-            this.screens.forEach((s, row) => {
+            for (const s of this.screens) {
                 const img = player.images[s];
-                if (!img || this.seen[s] === player.rev[s]) return;
-                this.baseCtx.putImageData(img, Math.floor((this.w - img.width) / 2), row * ROWS);
+                if (!img || this.seen[s] === player.rev[s]) continue;
+                this.baseCtx.putImageData(img, this.lay.place[s].x, this.lay.place[s].y);
                 this.seen[s] = player.rev[s];
                 any = true;
-            });
-            if (any && this.scale > 1) this.outCtx.drawImage(this.base, 0, 0, this.outW, this.outH);
-            return any;
+            }
+            if (patchKey !== this.patchKey) { this.patchKey = patchKey; any = true; }
+            if (!any) return false;
+            if (this.out !== this.base) this.outCtx.drawImage(this.base, 0, 0, this.outW, this.outH);
+            if (patches && this.outCtx) for (const p of patches) this.outCtx.drawImage(p.c, p.x, p.y);
+            return true;
         }
         get canvas() { return this.out; }
     }
 
+    /* ----------------------------------------------------------------------------------- frame schedule */
+
+    /**
+     * When the picture changes, as the recorder's own converter works it out: a frame only when something changed,
+     * stamped with the time of the first change (the console captures its two screens at different moments, and
+     * both screens of one refresh share a frame, which goes out 600 / fps ms after the first change). Static scenes
+     * cost nothing and nothing is repeated. Each frame also says which records it has seen (`off`: those before
+     * that file position), so it can be decoded exactly.
+     * @returns {{t:number, off:number}[]}
+     */
+    function buildSchedule(info, fps, inputsOn) {
+        const events = [];
+        for (let s = 0; s < 2; s++) for (const e of info.video[s]) events.push({ off: e.off, t: e.t, video: true });
+        if (inputsOn && INPUTS) {
+            for (const rec of info.inputs) {
+                const tr = new INPUTS.InputTrack();
+                tr.add(rec.t, rec.count, rec.payload);
+                for (const smp of tr.list) events.push({ off: rec.off, t: smp.us, video: false });
+            }
+        }
+        events.sort((a, b) => a.off - b.off); // the order of the file (stable: samples of one record stay in order)
+        const gap = 600000 / fps;
+        const out = [];
+        let dirty = true, dirtySince = 0, lastUs = 0, lastFrameUs = 0;
+        const emit = (off) => { out.push({ t: dirtySince, off }); lastFrameUs = dirtySince; dirty = false; };
+        for (const ev of events) {
+            if (dirty && ev.t >= dirtySince + gap) emit(ev.off);
+            if (ev.video && ev.t > lastUs) lastUs = ev.t;
+            if (!dirty) { dirty = true; dirtySince = ev.t; }
+        }
+        if (dirty) emit(Infinity);
+        const frameUs = 1e6 / fps;
+        const endUs = Math.max(lastUs, info.endUs || 0);
+        if (out.length && endUs - frameUs > lastFrameUs + frameUs) out.push({ t: endUs - frameUs, off: Infinity }); // the last picture, held to the end
+        return out;
+    }
+
     /* ----------------------------------------------------------------------------- encoder selection */
 
-    const VIDEO_CANDIDATES = [
-        { codec: 'avc1.640028', mux: 'avc', name: 'H.264' },
-        { codec: 'avc1.64002A', mux: 'avc', name: 'H.264' },
-        { codec: 'avc1.4D0028', mux: 'avc', name: 'H.264' },
-        { codec: 'avc1.42E028', mux: 'avc', name: 'H.264' },
-        { codec: 'vp09.00.40.08', mux: 'vp9', name: 'VP9' },
-        { codec: 'av01.0.08M.08', mux: 'av1', name: 'AV1' },
-    ];
     const AUDIO_CANDIDATES = [
         { codec: 'mp4a.40.2', mux: 'aac', name: 'AAC', bitrate: 160000 },
         { codec: 'opus', mux: 'opus', name: 'Opus', bitrate: 128000 },
     ];
     const AUDIO_RATE = 48000;
-
-    async function pickVideo(width, height, fps, bitrate) {
-        if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return null;
-        for (const c of VIDEO_CANDIDATES) {
-            const config = { codec: c.codec, width, height, bitrate, framerate: fps, latencyMode: 'quality' };
-            if (c.mux === 'avc') config.avc = { format: 'avc' };
-            try {
-                const r = await VideoEncoder.isConfigSupported(config);
-                if (r && r.supported) return { ...c, config };
-            } catch (e) { /* try the next one */ }
-        }
-        return null;
-    }
 
     async function pickAudio() {
         if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') return null;
@@ -263,10 +329,35 @@
         return null;
     }
 
+    /**
+     * H.264 first. Level 3.1 up to 1280 x 720, 4.0 above that, 5.1 for the high bit rates of the YouTube and editing
+     * purposes. Main profile may produce B-frames, whose pictures leave the encoder out of order, and the MP4 writer
+     * stops at a timestamp going back (seen in Firefox on Windows). Constrained Baseline has none, so it goes first
+     * where there is no AAC (the Firefox case); browsers with AAC keep Main.
+     */
+    async function pickVideo(width, height, fps, bitrate, aac, constant) {
+        if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return null;
+        const mbs = Math.ceil(width / 16) * Math.ceil(height / 16);
+        const lv = bitrate > 20000000 ? '33' : mbs > 3600 ? '28' : '1f';
+        const list = (aac ? ['avc1.4d40' + lv, 'avc1.42e0' + lv, 'avc1.6400' + lv] : ['avc1.42e0' + lv, 'avc1.4d40' + lv, 'avc1.6400' + lv])
+            .map((codec) => ({ codec, mux: 'avc', name: 'H.264' }));
+        list.push({ codec: 'vp09.00.40.08', mux: 'vp9', name: 'VP9' }, { codec: 'av01.0.08M.08', mux: 'av1', name: 'AV1' });
+        for (const c of list) {
+            const config = { codec: c.codec, width, height, bitrate, framerate: fps, latencyMode: 'quality' };
+            if (c.mux === 'avc') config.avc = { format: 'avc' };
+            if (constant) config.bitrateMode = 'constant'; // Discord: a size to keep (a variable rate went 34% over in Chrome)
+            try {
+                const r = await VideoEncoder.isConfigSupported(config);
+                if (r && r.supported) return { ...c, config };
+            } catch (e) { /* try the next one */ }
+        }
+        return null;
+    }
+
     /** What this browser will produce, for showing before the person presses Convert. */
     async function probe() {
-        const v = await pickVideo(400, 480, 30, 2000000);
         const a = await pickAudio();
+        const v = await pickVideo(400, 480, 30, 3500000, !!(a && a.mux === 'aac'));
         return { video: v ? v.name : null, audio: a ? a.name : null };
     }
 
@@ -280,143 +371,217 @@
         return e;
     }
 
+    /** Which frames of the schedule make a part of the recording [from, to) seconds, with times relative to the part. */
+    function cutSchedule(frames, fps, fromUs, toUs) {
+        let i0 = 0;
+        for (let i = 0; i < frames.length; i++) { if (frames[i].t <= fromUs) i0 = i; else break; } // the picture showing at the start
+        const out = [];
+        for (let i = i0; i < frames.length && frames[i].t < toUs; i++) out.push({ t: Math.max(0, frames[i].t - fromUs), off: frames[i].off, at: Math.max(frames[i].t, fromUs) });
+        const frameUs = 1e6 / fps, clip = toUs - fromUs;
+        if (out.length && clip - frameUs > out[out.length - 1].t + frameUs) out.push({ t: clip - frameUs, off: out[out.length - 1].off, at: toUs - frameUs });
+        return { frames: out, clipUs: clip };
+    }
+
     /**
      * @param {RecordingPlayer} player
-     * @param {{layout:'both'|'top'|'bottom', scale:1|2|3, quality:'small'|'balanced'|'high', sound:boolean}} opts
+     * @param {{layout:'auto'|'top'|'bottom'|'side', scale:1|2|3, quality:'normal'|'high'|'edit'|'discord',
+     *          sound:'console'|'raw'|'off', inputs:boolean, trim:{from:number,to:number}|null}} opts  trim in seconds
      * @param {{onStage?:Function, onProgress?:Function, onPreview?:Function, cancelled?:Function}} hooks
-     * @returns {Promise<{blob:Blob, video:string, audio:string|null, width:number, height:number, fps:number, frames:number, seconds:number}>}
      */
     async function convert(player, opts, hooks) {
         hooks = hooks || {};
         const info = player.info;
         const fps = Math.min(60, Math.max(1, info.header.fps || 30));
-        const comp = new Composer(player, opts.layout, opts.scale);
-        const cancelled = () => hooks.cancelled && hooks.cancelled();
-        const stage = (s) => hooks.onStage && hooks.onStage(s);
-        const progress = (f, extra) => hooks.onProgress && hooks.onProgress(Math.min(1, Math.max(0, f)), extra);
+        const inputsOn = !!(opts.inputs && INPUTS && info.inputs && info.inputs.length);
+        const lay = layoutSize(info, opts.layout);
+        const fullUs = Math.max(info.endUs || 0, 1);
+        let frames, clipUs, fromUs = 0;
+        const base = buildSchedule(info, fps, inputsOn);
+        if (opts.trim) {
+            fromUs = Math.max(0, opts.trim.from * 1e6);
+            const cut = cutSchedule(base, fps, fromUs, Math.min(fullUs, opts.trim.to * 1e6));
+            frames = cut.frames;
+            clipUs = cut.clipUs;
+        } else {
+            frames = base.map((f) => ({ t: f.t, off: f.off, at: f.t }));
+            clipUs = fullUs;
+        }
+        if (!frames.length) throw new Error('There is nothing to convert in that part of the recording.');
+        const seconds = clipUs / 1e6;
 
         if (typeof Mp4Muxer === 'undefined') throw new Error('The MP4 writer did not load (vendor/mp4-muxer.js). Reload the page and try again.');
-        const bitrate = targetBitrate(comp.w, comp.h, fps, opts.quality, opts.scale);
-        const vcfg = await pickVideo(comp.outW, comp.outH, fps, bitrate);
-        if (!vcfg) {
-            throw new Error('This browser cannot encode video (no WebCodecs encoder). Try a recent Chrome, Edge or Safari on a computer.');
-        }
-        const wantAudio = !!opts.sound && info.audio.length > 0 && info.header.audioRate > 0;
+        const wantAudio = opts.sound !== 'off' && info.audio.length > 0 && info.header.audioRateMilli > 0;
         const acfg = wantAudio ? await pickAudio() : null;
+        const discord = opts.quality === 'discord';
+        let bitrate = targetBitrate(lay.w, lay.h, opts.quality, opts.scale, seconds);
 
-        const target = new Mp4Muxer.ArrayBufferTarget();
-        const muxer = new Mp4Muxer.Muxer({
-            target,
-            video: { codec: vcfg.mux, width: comp.outW, height: comp.outH, frameRate: fps },
-            audio: acfg ? { codec: acfg.mux, numberOfChannels: 2, sampleRate: AUDIO_RATE } : undefined,
-            fastStart: 'in-memory',
-            firstTimestampBehavior: 'cross-track-offset',
-        });
+        // the sound is mixed and resampled once, whatever the number of passes
+        let rs = null;
+        if (acfg) {
+            hooks.onStage && hooks.onStage('Mixing the sound');
+            await sleep(0);
+            const placed = R3D.buildAudio(info.audio, info.header.audioRateMilli, fullUs, { eq: opts.sound === 'console' });
+            let pcm = placed.pcm;
+            if (opts.trim) {
+                const hz = info.header.audioRate;
+                pcm = pcm.subarray(Math.min(pcm.length >> 1, Math.round((fromUs / 1e6) * hz)) * 2, Math.min(pcm.length >> 1, Math.round(((fromUs + clipUs) / 1e6) * hz)) * 2);
+            }
+            await sleep(0);
+            rs = R3D.resampleStereo(pcm, info.header.audioRate, AUDIO_RATE);
+        }
 
-        let encError = null;
-        let venc = null, aenc = null;
-        try {
-            /* ---- sound: mixed and resampled up front, then fed to the encoder in step with the picture so the
-                   file comes out interleaved (the muxer keeps the order it is given) ---- */
-            let rs = null;
-            let audioPos = 0; // next output sample to hand to the encoder
-            const AUDIO_CHUNK = 4800; // 100 ms
-            const feedAudio = async (untilSec) => {
-                while (rs && audioPos < rs.frames && audioPos / AUDIO_RATE <= untilSec) {
-                    const n = Math.min(AUDIO_CHUNK, rs.frames - audioPos);
-                    const data = new Float32Array(n * 2);
-                    data.set(rs.left.subarray(audioPos, audioPos + n), 0);
-                    data.set(rs.right.subarray(audioPos, audioPos + n), n);
-                    const ad = new AudioData({ format: 'f32-planar', sampleRate: AUDIO_RATE, numberOfFrames: n, numberOfChannels: 2, timestamp: Math.round((audioPos / AUDIO_RATE) * 1e6), data });
-                    aenc.encode(ad);
-                    ad.close();
-                    audioPos += n;
-                    if (encError) throw encError;
-                    while (aenc.encodeQueueSize > 16) await sleep(2);
+        let result = await pass(bitrate);
+        let squeezed = false;
+        if (discord && result.blob.size > DISCORD_BYTES) { // still too big: once more, the rate cut by as much
+            squeezed = true;
+            hooks.onStage && hooks.onStage('Squeezing under 10 MB');
+            bitrate = Math.max(DISCORD_MIN, Math.floor(bitrate * (DISCORD_BYTES / result.blob.size) * 0.9));
+            result = await pass(bitrate);
+        }
+        result.squeezed = squeezed;
+        result.discordBlurry = discord && discordRate(seconds) < DISCORD_MIN;
+        result.overLimit = discord && result.blob.size > DISCORD_BYTES;
+        return result;
+
+        async function pass(bitrate) {
+            const comp = new Composer(player, opts.layout, opts.scale, inputsOn);
+            const cancelled = () => hooks.cancelled && hooks.cancelled();
+            const vcfg = await pickVideo(comp.outW, comp.outH, fps, bitrate, !!(acfg && acfg.mux === 'aac'), discord);
+            if (!vcfg) {
+                throw new Error('This browser cannot encode video (no WebCodecs encoder). Try a recent Chrome, Edge or Safari on a computer.');
+            }
+            // the MP4 in 16 MB pieces, not one buffer: Firefox makes no Blob of a buffer over 2 GB (3x for editing gets there)
+            const parts = [];
+            let partsEnd = 0, partsOk = true;
+            const target = new Mp4Muxer.StreamTarget({ chunked: true, onData: (data, pos) => {
+                if (pos !== partsEnd) partsOk = false;
+                parts.push(data);
+                partsEnd = pos + data.byteLength;
+            } });
+            const muxer = new Mp4Muxer.Muxer({
+                target,
+                video: { codec: vcfg.mux, width: comp.outW, height: comp.outH, frameRate: fps },
+                audio: acfg ? { codec: acfg.mux, numberOfChannels: 2, sampleRate: AUDIO_RATE } : undefined,
+                fastStart: 'in-memory',
+                firstTimestampBehavior: 'cross-track-offset',
+            });
+            let encError = null;
+            let venc = null, aenc = null;
+            try {
+                /* ---- sound, fed to the encoder in step with the picture so the file comes out interleaved ---- */
+                let audioPos = 0; // next output sample to hand to the encoder
+                const AUDIO_CHUNK = 4800; // 100 ms
+                const feedAudio = async (untilSec) => {
+                    while (rs && audioPos < rs.frames && audioPos / AUDIO_RATE <= untilSec) {
+                        const n = Math.min(AUDIO_CHUNK, rs.frames - audioPos);
+                        const data = new Float32Array(n * 2);
+                        data.set(rs.left.subarray(audioPos, audioPos + n), 0);
+                        data.set(rs.right.subarray(audioPos, audioPos + n), n);
+                        const ad = new AudioData({ format: 'f32-planar', sampleRate: AUDIO_RATE, numberOfFrames: n, numberOfChannels: 2, timestamp: Math.round((audioPos / AUDIO_RATE) * 1e6), data });
+                        aenc.encode(ad);
+                        ad.close();
+                        audioPos += n;
+                        if (encError) throw encError;
+                        while (aenc.encodeQueueSize > 16) await sleep(2);
+                    }
+                };
+                if (acfg) {
+                    aenc = new AudioEncoder({
+                        output: (chunk, meta) => { try { muxer.addAudioChunk(chunk, meta); } catch (e) { encError = encError || e; } },
+                        error: (e) => { encError = e; },
+                    });
+                    aenc.configure({ ...acfg.config, bitrate: discord ? DISCORD_AUDIO : acfg.bitrate });
                 }
-            };
-            if (acfg) {
-                stage('Mixing the sound');
-                await sleep(0);
-                const tl = R3D.buildAudioTimeline(info.audio, info.header.audioRate, info.durationUs);
-                await sleep(0);
-                rs = R3D.resampleStereo(tl.pcm, info.header.audioRate, AUDIO_RATE);
-                aenc = new AudioEncoder({
-                    output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+
+                /* ---- picture ---- */
+                hooks.onStage && hooks.onStage('Converting the picture');
+                venc = new VideoEncoder({
+                    output: (chunk, meta) => { try { muxer.addVideoChunk(chunk, meta); } catch (e) { encError = encError || e; } },
                     error: (e) => { encError = e; },
                 });
-                aenc.configure(acfg.config);
-            }
-
-            /* ---- picture ---- */
-            stage('Converting the picture');
-            venc = new VideoEncoder({
-                output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
-                error: (e) => { encError = e; },
-            });
-            venc.configure(vcfg.config);
-            player.reset();
-            const frameUs = 1e6 / fps;
-            const total = Math.max(1, Math.ceil((info.durationUs * fps) / 1e6 - 1e-6));
-            let lastYield = performance.now(), lastPreview = 0;
-            for (let k = 0; k < total; k++) {
-                if (cancelled()) throw abortError();
-                const T = k * frameUs;
-                await player.advanceTo(T + frameUs / 2); // the frame nearest to this tick
-                player.render();
-                comp.draw(player);
-                const vf = new VideoFrame(comp.canvas, { timestamp: Math.round(T), duration: Math.round(frameUs) });
-                venc.encode(vf, { keyFrame: k % Math.max(1, Math.round(fps * 2)) === 0 });
-                vf.close();
-                if (encError) throw encError;
-                while (venc.encodeQueueSize > 8) {
-                    await sleep(2);
+                venc.configure(vcfg.config);
+                player.reset();
+                const frameUs = 1e6 / fps;
+                const track = inputsOn ? new INPUTS.InputTrack() : null;
+                if (track) for (const rec of info.inputs) track.add(rec.t, rec.count, rec.payload);
+                const inLayout = inputsOn ? INPUTS.layout(comp.screensDesc()) : null;
+                let inState = null, inPatches = null, inKey = 0;
+                const allKeys = opts.quality === 'edit';
+                const keyEvery = Math.max(1, Math.round(fps * 2));
+                let lastYield = performance.now(), lastPreview = 0;
+                for (let k = 0; k < frames.length; k++) {
+                    if (cancelled()) throw abortError();
+                    const f = frames[k];
+                    await player.advanceToOff(f.off);
+                    player.render();
+                    if (track) {
+                        const st = track.at(f.at);
+                        if (!INPUTS.same(st, inState)) {
+                            inState = { ...st };
+                            inKey++;
+                            inPatches = INPUTS.patches(inLayout, inState, comp.w, comp.h, opts.scale).map((p) => {
+                                const c = makeCanvas(p.w, p.h);
+                                c.getContext('2d').putImageData(new ImageData(p.data, p.w, p.h), 0, 0);
+                                return { c, x: p.x, y: p.y };
+                            });
+                        }
+                    }
+                    comp.draw(player, inPatches, inKey);
+                    const vf = new VideoFrame(comp.canvas, { timestamp: Math.round(f.t), duration: Math.round(frameUs) });
+                    venc.encode(vf, { keyFrame: allKeys || k % keyEvery === 0 });
+                    vf.close();
                     if (encError) throw encError;
+                    while (venc.encodeQueueSize > 8) {
+                        await sleep(2);
+                        if (encError) throw encError;
+                    }
+                    await feedAudio(f.t / 1e6 + 0.3); // keep the sound about 300 ms ahead of the picture
+                    const now = performance.now();
+                    if (hooks.onPreview && now - lastPreview > 90) {
+                        lastPreview = now;
+                        hooks.onPreview(player, f.at);
+                    }
+                    if (now - lastYield > 40) {
+                        hooks.onProgress && hooks.onProgress(Math.min(1, 0.02 + 0.96 * ((k + 1) / frames.length)), { frame: k + 1, frames: frames.length, timeUs: f.t });
+                        await sleep(0);
+                        lastYield = performance.now();
+                    }
                 }
-                await feedAudio(T / 1e6 + 0.3); // keep the sound about 300 ms ahead of the picture
-                const now = performance.now();
-                if (hooks.onPreview && now - lastPreview > 90) {
-                    lastPreview = now;
-                    hooks.onPreview(player, T);
+                if (hooks.onPreview) hooks.onPreview(player, fromUs + clipUs);
+                hooks.onStage && hooks.onStage('Packing the MP4');
+                await feedAudio(Infinity);
+                await venc.flush();
+                venc.close();
+                venc = null;
+                if (aenc) {
+                    await aenc.flush();
+                    aenc.close();
+                    aenc = null;
                 }
-                if (now - lastYield > 40) {
-                    progress(0.02 + 0.96 * ((k + 1) / total), { frame: k + 1, frames: total, timeUs: T });
-                    await sleep(0);
-                    lastYield = performance.now();
-                }
+                if (encError) throw encError;
+                muxer.finalize();
+                if (!partsOk) throw new Error('The MP4 was written out of order.');
+                hooks.onProgress && hooks.onProgress(1);
+                return {
+                    blob: new Blob(parts, { type: 'video/mp4' }),
+                    video: vcfg.name,
+                    audio: acfg ? acfg.name : null,
+                    soundSkipped: wantAudio && !acfg,
+                    inputsMissing: !!opts.inputs && !inputsOn,
+                    width: comp.outW,
+                    height: comp.outH,
+                    fps,
+                    frames: frames.length,
+                    seconds,
+                    bitrate,
+                    decodeErrors: player.errors,
+                };
+            } finally {
+                try { if (venc && venc.state !== 'closed') venc.close(); } catch (e) { /* already closed */ }
+                try { if (aenc && aenc.state !== 'closed') aenc.close(); } catch (e) { /* already closed */ }
             }
-            if (hooks.onPreview) hooks.onPreview(player, total * frameUs);
-            stage('Packing the MP4');
-            await feedAudio(Infinity);
-            await venc.flush();
-            venc.close();
-            venc = null;
-            if (aenc) {
-                await aenc.flush();
-                aenc.close();
-                aenc = null;
-            }
-            if (encError) throw encError;
-            muxer.finalize();
-            progress(1);
-            const blob = new Blob([target.buffer], { type: 'video/mp4' });
-            return {
-                blob,
-                video: vcfg.name,
-                audio: acfg ? acfg.name : null,
-                soundSkipped: wantAudio && !acfg,
-                width: comp.outW,
-                height: comp.outH,
-                fps,
-                frames: total,
-                seconds: total / fps,
-                decodeErrors: player.errors,
-            };
-        } finally {
-            try { if (venc && venc.state !== 'closed') venc.close(); } catch (e) { /* already closed */ }
-            try { if (aenc && aenc.state !== 'closed') aenc.close(); } catch (e) { /* already closed */ }
         }
     }
 
-    root.R3DConvert = { summarize, formatBytes, formatDuration, RecordingPlayer, Composer, layoutSize, targetBitrate, probe, convert, CODEC_INFO };
+    root.R3DConvert = { summarize, formatBytes, formatDuration, RecordingPlayer, Composer, layoutSize, targetBitrate, buildSchedule, cutSchedule, probe, convert, CODEC_INFO, QUALITY, DISCORD_BYTES, discordRate, DISCORD_MIN };
 })(typeof self !== 'undefined' ? self : this);

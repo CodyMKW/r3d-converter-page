@@ -117,9 +117,10 @@
                 <fieldset>
                     <legend>Screens</legend>
                     <div class="seg" role="radiogroup" aria-label="Screens">
-                        <label><input type="radio" name="layout" value="both" checked><span>Both</span></label>
-                        <label><input type="radio" name="layout" value="top"><span>Top only</span></label>
-                        <label><input type="radio" name="layout" value="bottom"><span>Bottom only</span></label>
+                        <label><input type="radio" name="layout" value="auto" checked><span>As recorded</span></label>
+                        <label><input type="radio" name="layout" value="top"><span>Top</span></label>
+                        <label><input type="radio" name="layout" value="bottom"><span>Bottom</span></label>
+                        <label><input type="radio" name="layout" value="side"><span>Side by side</span></label>
                     </div>
                 </fieldset>
                 <fieldset>
@@ -129,21 +130,37 @@
                         <label><input type="radio" name="scale" value="2"><span>2×</span></label>
                         <label><input type="radio" name="scale" value="3"><span>3×</span></label>
                     </div>
-                    <p class="help" id="sizeHelp">1× is the real 3DS resolution. 2× and 3× use sharp pixels, which holds up better on phones.</p>
+                    <p class="help" id="sizeHelp">1× is the real 3DS resolution. 2× and 3× keep the pixels sharp in editors and on big screens, and the file gets bigger.</p>
                 </fieldset>
                 <fieldset>
-                    <legend>Quality</legend>
-                    <div class="seg" role="radiogroup" aria-label="Quality">
-                        <label><input type="radio" name="quality" value="small"><span>Smaller file</span></label>
-                        <label><input type="radio" name="quality" value="balanced" checked><span>Balanced</span></label>
-                        <label><input type="radio" name="quality" value="high"><span>Sharper</span></label>
+                    <legend>Made for</legend>
+                    <div class="seg" role="radiogroup" aria-label="Made for">
+                        <label><input type="radio" name="quality" value="normal" checked><span>Sharing</span></label>
+                        <label><input type="radio" name="quality" value="high"><span>YouTube</span></label>
+                        <label><input type="radio" name="quality" value="edit"><span>Editing</span></label>
+                        <label><input type="radio" name="quality" value="discord"><span>Discord</span></label>
                     </div>
+                    <p class="help" id="qualityHelp"></p>
                 </fieldset>
-                <div>
-                    <label class="switch"><input type="checkbox" id="sound" checked><span class="track"></span>Keep the sound</label>
-                    <p class="help" id="soundHelp" hidden></p>
-                </div>
+                <fieldset>
+                    <legend>Buttons</legend>
+                    <div class="seg" role="radiogroup" aria-label="Buttons">
+                        <label><input type="radio" name="inputs" value="0" checked><span>Hide</span></label>
+                        <label><input type="radio" name="inputs" value="1"><span>Show</span></label>
+                    </div>
+                    <p class="help" id="inputsHelp">Shows the buttons being pressed, beside the bottom screen or in a corner.</p>
+                </fieldset>
+                <fieldset>
+                    <legend>Sound</legend>
+                    <div class="seg" role="radiogroup" aria-label="Sound">
+                        <label><input type="radio" name="sound" value="console" checked><span>Like the console</span></label>
+                        <label><input type="radio" name="sound" value="raw"><span>As recorded</span></label>
+                        <label><input type="radio" name="sound" value="off"><span>None</span></label>
+                    </div>
+                    <p class="help" id="soundHelp">Like the console takes the edge off the treble, the way the app's own MP4s sound. As recorded leaves it as the 3DS mixed it.</p>
+                </fieldset>
                 <p class="estimate" id="estimate"></p>
+                <p class="help">Need DNxHR for DaVinci Resolve, a lossless file or one file per screen? Try <a href="https://github.com/BolgarMaxym97/3ds-recorder/blob/main/docs/pc-converter.md">r3d2video for Windows</a>.</p>
             </form>
 
             <div class="actions" id="blkActions">
@@ -160,6 +177,16 @@
                 <h2>Your MP4 is ready</h2>
                 <video id="video" controls playsinline preload="metadata"></video>
                 <p class="stats" id="resultStats"></p>
+                <div class="trim" id="trim">
+                    <h3>Cut a part</h3>
+                    <p class="help">Play the video and pause where the part should start, then press Start here. Do the same for the end. The part is made again from the recording, so it loses nothing.</p>
+                    <div class="trim-row">
+                        <button class="key quiet" id="trimStart" type="button">Start here</button>
+                        <span id="trimRange" class="trim-range"></span>
+                        <button class="key quiet" id="trimEnd" type="button">End here</button>
+                    </div>
+                    <div class="actions"><button class="key" id="trimGo" type="button">Make this part</button></div>
+                </div>
                 <div class="actions">
                     <a class="key go" id="dl" download="recording.mp4" href="#">Download MP4</a>
                     <button class="key quiet" id="againBtn" type="button">Change settings</button>
@@ -200,7 +227,7 @@
             </li>
             <li class="blue">
                 <h3>Convert it here</h3>
-                <p>Choose the file at the top of this page, pick the screens, the size and whether to keep the sound, then press Convert.</p>
+                <p>Choose the file at the top of this page, pick the screens, the size, what it is for and how the sound should be, then press Convert.</p>
             </li>
         </ol>
     </section>
@@ -246,11 +273,23 @@
             </details>
             <details>
                 <summary>Why are there black bars?</summary>
-                <div><p>The top screen is 400 pixels wide and the bottom one is 320. With both stacked, the bottom screen sits in the middle with 40 pixels of black on each side. Choose Top only or Bottom only to export one screen.</p></div>
+                <div><p>The top screen is 400 pixels wide and the bottom one is 320. With both stacked, the bottom screen sits in the middle with 40 pixels of black on each side. Choose Top or Bottom to export one screen, or Side by side to put them next to each other with no bars. If the recording has button presses, they are drawn in those bars.</p></div>
             </details>
             <details>
                 <summary>Which size should I pick?</summary>
                 <div><p>1× is the real 3DS resolution: 400 × 480 for both screens. 2× and 3× scale it up with sharp pixels, which looks much better on phones and when a site re-compresses the video. The file gets bigger too.</p></div>
+            </details>
+            <details>
+                <summary>What does “Made for” change?</summary>
+                <div><p>Only how many bits the video gets. Sharing is a good picture at a size that is easy to send. YouTube gives it more, because YouTube re-encodes whatever you upload. Editing makes every frame a key frame at a high bit rate, so an editor can cut anywhere, and the file is much bigger. Discord keeps the whole file under 10 MB, and a long recording will look blurry doing it, so cut a shorter part.</p></div>
+            </details>
+            <details>
+                <summary>Can I cut a part of the video?</summary>
+                <div><p>Yes. After converting, play the MP4, pause where the part should start and press Start here, then do the same for the end and press Make this part. The part is made again from the recording, not trimmed from the MP4, so it does not lose any quality.</p></div>
+            </details>
+            <details>
+                <summary>Why does the frame rate vary?</summary>
+                <div><p>The recorder only writes a picture when the screen changes, and the console captures its two screens at slightly different moments. Like the app's own MP4s, the video only has a frame when something changed, stamped with the time it changed, so nothing repeats and still scenes cost almost nothing. Players show it as up to the recording's frame rate.</p></div>
             </details>
             <details>
                 <summary>There's no sound, or it won't play</summary>
@@ -284,6 +323,7 @@
 
 <script src="vendor/mp4-muxer.js"></script>
 <script src="js/r3d.js"></script>
+<script src="js/inputs.js"></script>
 <script src="js/convert.js"></script>
 <script src="js/app.js"></script>
 </body>
