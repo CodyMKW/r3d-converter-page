@@ -159,6 +159,14 @@
                     </div>
                     <p class="help" id="soundHelp">Like the console takes the edge off the treble, the way the app's own MP4s sound. As recorded leaves it as the 3DS mixed it.</p>
                 </fieldset>
+                <fieldset id="smoothSet">
+                    <legend>Smoothness</legend>
+                    <div class="seg" role="radiogroup" aria-label="Smoothness">
+                        <label><input type="radio" name="smooth" value="0" checked><span>As recorded</span></label>
+                        <label><input type="radio" name="smooth" value="1"><span>Smooth 60</span></label>
+                    </div>
+                    <p class="help" id="smoothHelp">A 60 fps game is recorded at 30 at most, and less on an Old 3DS. Smooth 60 makes the missing frames from the two around them, so the video has a frame at every refresh of the console's screen. It downloads a 33 MB model the first time, runs on your computer and takes a while on long recordings. The top screen is smoothed (the bottom one in a bottom-screen recording); the other keeps its frames as recorded.</p>
+                </fieldset>
                 <fieldset id="voiceSet" hidden>
                     <legend>Your voice</legend>
                     <div class="seg" role="radiogroup" aria-label="Voice volume">
@@ -310,6 +318,10 @@
                 <div><p>Only how many bits the video gets. Sharing is a good picture at a size that is easy to send. YouTube gives it more, because YouTube re-encodes whatever you upload. Editing makes every frame a key frame at a high bit rate, so an editor can cut anywhere, and the file is much bigger. Discord keeps the whole file under 10 MB, and a long recording will look blurry doing it, so cut a shorter part.</p></div>
             </details>
             <details>
+                <summary>What does Smooth 60 do?</summary>
+                <div><p>A 3DS game that runs at 60 frames a second is recorded at 30 at most, and less on an Old 3DS. Smooth 60 uses a small neural network (RIFE) to make the missing frames from the two around them, so the video has a frame at every refresh of the console's screen. It runs on your computer, so nothing is uploaded, but it downloads about 33 MB the first time and is much faster on a computer with a graphics card (WebGPU). It smooths the top screen, or the bottom one in a bottom-screen recording. Pauses and scene cuts are left alone.</p></div>
+            </details>
+            <details>
                 <summary>Can I cut a part of the video?</summary>
                 <div><p>Yes. After converting, play the MP4, pause where the part should start and press Start here, then do the same for the end and press Make this part. The part is made again from the recording, not trimmed from the MP4, so it does not lose any quality.</p></div>
             </details>
@@ -350,6 +362,7 @@
 <script src="vendor/mp4-muxer.js"></script>
 <script src="js/r3d.js"></script>
 <script src="js/inputs.js"></script>
+<script src="js/smooth.js"></script>
 <script src="js/convert.js"></script>
 <script src="js/app.js"></script>
 </body>

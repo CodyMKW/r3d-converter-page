@@ -12,7 +12,7 @@
         blkActions: $('blkActions'), blkProgress: $('blkProgress'), blkResult: $('blkResult'), blkError: $('blkError'),
         fileName: $('fileName'), fileMeta: $('fileMeta'),
         fLength: $('fLength'), fDate: $('fDate'), fConsole: $('fConsole'), fScreens: $('fScreens'), fFps: $('fFps'), fSound: $('fSound'),
-        voiceSet: $('voiceSet'), voiceMore: $('voiceMore'), soundHelp: $('soundHelp'), qualityHelp: $('qualityHelp'), inputsHelp: $('inputsHelp'), estimate: $('estimate'),
+        smoothSet: $('smoothSet'), voiceSet: $('voiceSet'), voiceMore: $('voiceMore'), soundHelp: $('soundHelp'), qualityHelp: $('qualityHelp'), inputsHelp: $('inputsHelp'), estimate: $('estimate'),
         trim: $('trim'), trimStart: $('trimStart'), trimEnd: $('trimEnd'), trimGo: $('trimGo'), trimRange: $('trimRange'),
         convert: $('convertBtn'), cancel: $('cancelBtn'), cancelRow: $('cancelRow'),
         progLabel: $('progLabel'), progText: $('progText'), meter: $('meter'), meterFill: $('meterFill'),
@@ -256,6 +256,10 @@
             ? 'Shows the buttons being pressed, beside the bottom screen or in a corner.'
             : 'This recording has no button presses: it was made before 3DS Recorder 1.6.0, or with Record Buttons off.';
         els.voiceSet.hidden = !sum.hasVoice;
+        // Smooth 60 needs the extra script and a recording below 60 fps (at 60 nothing is missing)
+        const smoothOk = typeof R3DSmooth !== 'undefined' && (state.info.header.fps || 30) < 60;
+        els.smoothSet.hidden = !smoothOk;
+        if (!smoothOk) document.querySelector('input[name="smooth"][value="0"]').checked = true;
         restoreOptions();
         voiceRows();
 
@@ -307,18 +311,18 @@
         return {
             layout: checked('layout'), scale: +checked('scale'), quality: checked('quality'),
             inputs: checked('inputs') === '1', sound: checked('sound'), trim: null,
-            mic: +checked('mic'), game: +checked('game'), clean: checked('clean') !== '0',
+            mic: +checked('mic'), game: +checked('game'), clean: checked('clean') !== '0', smooth: checked('smooth') === '1',
         };
     }
 
     /** The choices are remembered in this browser (storage may be off: then the defaults). */
     function saveOptions() {
-        try { localStorage.setItem(SAVED, JSON.stringify({ layout: checked('layout'), scale: checked('scale'), quality: checked('quality'), inputs: checked('inputs'), sound: checked('sound'), mic: checked('mic'), game: checked('game'), clean: checked('clean') })); } catch (e) { /* not kept */ }
+        try { localStorage.setItem(SAVED, JSON.stringify({ layout: checked('layout'), scale: checked('scale'), quality: checked('quality'), inputs: checked('inputs'), sound: checked('sound'), mic: checked('mic'), game: checked('game'), clean: checked('clean'), smooth: checked('smooth') })); } catch (e) { /* not kept */ }
     }
     function restoreOptions() {
         let saved = {};
         try { saved = JSON.parse(localStorage.getItem(SAVED) || '{}') || {}; } catch (e) { /* defaults */ }
-        for (const name of ['layout', 'scale', 'quality', 'inputs', 'sound', 'mic', 'game', 'clean']) {
+        for (const name of ['layout', 'scale', 'quality', 'inputs', 'sound', 'mic', 'game', 'clean', 'smooth']) {
             const radios = [...document.querySelectorAll(`input[name="${name}"]`)];
             const want = radios.find((r) => r.value === String(saved[name]) && !r.disabled);
             const pick = want || radios.find((r) => r.defaultChecked && !r.disabled) || radios.find((r) => !r.disabled);
@@ -412,7 +416,8 @@
             result = await C.convert(state.player, opts, {
                 cancelled: () => state.cancel,
                 onStage: (s) => { els.progLabel.textContent = s; },
-                onProgress: (f, x) => setMeter(f, null, x && x.frames ? `${Math.round(f * 100)}%  (frame ${x.frame} of ${x.frames})` : undefined),
+                log: (m) => { try { console.debug(m); } catch (e) { /* no console */ } },
+                onProgress: (f, x) => setMeter(f, null, x && x.frames ? `${Math.round(f * 100)}%  (frame ${x.frame} of ${x.frames}${x.made ? ', ' + x.made.toLocaleString() + ' made between' : ''})` : undefined),
                 onPreview: (p, tUs) => { drawPreview(p); setScrub(Math.min(tUs / 1000, +els.scrubber.max)); },
             });
         } catch (e) {
@@ -445,6 +450,12 @@
         const notes = [];
         if (result.decodeErrors) notes.push({ bad: true, text: `${result.decodeErrors} frame${result.decodeErrors === 1 ? ' was' : 's were'} damaged in the recording and could not be decoded; those moments may show an old picture.` });
         if (result.soundSkipped) notes.push({ text: 'The MP4 has no sound because this browser cannot encode it.' });
+        if (result.smoothFailed) notes.push({ bad: true, text: 'Smooth 60 could not start (' + result.smoothFailed + '), so the video has the frames as recorded.' });
+        else if (result.smooth) {
+            const sm = result.smooth;
+            notes.push({ text: `Smooth 60 made ${sm.made.toLocaleString()} frames between the recorded ones (${sm.ep === 'webgpu' ? 'on the graphics card' : 'on the processor'})` + (sm.held ? `, left ${sm.held} pause${sm.held === 1 ? '' : 's'} alone` : '') + (sm.cuts ? ` and ${sm.cuts} scene cut${sm.cuts === 1 ? '' : 's'}` : '') + '.' });
+            if (sm.broken) notes.push({ bad: true, text: 'The network stopped part-way (' + sm.broken + '); the rest has the frames as recorded.' });
+        }
         if (result.inputsMissing) notes.push({ text: 'This recording has no button presses, so there is nothing to show.' });
         if (result.discordBlurry) notes.push({ text: 'This is too long to fit in 10 MB without going blurry. Cut a shorter part below for a sharper one.' });
         else if (result.overLimit) notes.push({ bad: true, text: `Still over 10 MB (${C.formatBytes(result.blob.size)}) after squeezing it. Cut a shorter part below.` });

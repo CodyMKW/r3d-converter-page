@@ -11,6 +11,7 @@
     'use strict';
     const R3D = root.R3D;
     const INPUTS = root.R3DInputs || null; // inputs.js: the button-press overlay
+    const SMOOTH = root.R3DSmooth || null; // smooth.js: Smooth 60 (loaded only when the option is on)
     const ROWS = R3D.ROWS;
 
     const CODEC_INFO = {
@@ -256,13 +257,13 @@
             return { outW: this.w, outH: this.h, topX: t ? t.x : -1, topY: t ? t.y : -1, botX: b ? b.x : -1, botY: b ? b.y : -1 };
         }
         /** Draws what changed: screens whose image changed, or a new overlay (`patches`, with a key that names it). */
-        draw(player, patches, patchKey) {
+        draw(source, patches, patchKey) { // source: the player, or a snapshot of it ({ images, rev })
             let any = false;
             for (const s of this.screens) {
-                const img = player.images[s];
-                if (!img || this.seen[s] === player.rev[s]) continue;
+                const img = source.images[s];
+                if (!img || this.seen[s] === source.rev[s]) continue;
                 this.baseCtx.putImageData(img, this.lay.place[s].x, this.lay.place[s].y);
-                this.seen[s] = player.rev[s];
+                this.seen[s] = source.rev[s];
                 any = true;
             }
             if (patchKey !== this.patchKey) { this.patchKey = patchKey; any = true; }
@@ -361,7 +362,8 @@
     async function pickVideo(width, height, fps, bitrate, aac, constant) {
         if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return null;
         const mbs = Math.ceil(width / 16) * Math.ceil(height / 16);
-        const lv = bitrate > 20000000 ? '33' : mbs > 3600 ? '28' : '1f';
+        const mbps = mbs * fps; // macroblocks a second: level 3.1 has 108000, 4.0 245760
+        const lv = bitrate > 20000000 || mbps > 245760 ? '33' : mbs > 3600 || mbps > 108000 ? '28' : '1f';
         const list = (aac ? ['avc1.4d40' + lv, 'avc1.42e0' + lv, 'avc1.6400' + lv] : ['avc1.42e0' + lv, 'avc1.4d40' + lv, 'avc1.6400' + lv])
             .map((codec) => ({ codec, mux: 'avc', name: 'H.264' }));
         list.push({ codec: 'vp09.00.40.08', mux: 'vp9', name: 'VP9' }, { codec: 'av01.0.08M.08', mux: 'av1', name: 'AV1' });
@@ -456,6 +458,20 @@
             rs = R3D.resampleStereo(pcm, info.header.audioRate, AUDIO_RATE);
         }
 
+        // Smooth 60: the network (and its runtime) comes from the smooth/ folder beside the page, the first time it is wanted
+        let smoothNet = null, smoothFailed = null, smoothNote = '';
+        if (opts.smooth && SMOOTH && fps < 60) {
+            hooks.onStage && hooks.onStage('Loading the smoothing model (33 MB)');
+            try {
+                smoothNet = await SMOOTH.create(new URL('smooth/', root.location.href).href, hooks.log);
+                const ms = await smoothNet.speed();
+                const extra = Math.max(0, Math.round(seconds * 1e6 / SMOOTH.REFRESH_US - frames.length));
+                smoothNote = `smoothing: about ${formatDuration(Math.max(1, Math.round(extra * ms / 1000)))} on this computer (${smoothNet.ep === 'webgpu' ? 'graphics card' : 'processor, slow'})`;
+            } catch (e) {
+                smoothFailed = (e && e.message) || String(e);
+            }
+        }
+
         let result = await pass(bitrate);
         let squeezed = false;
         if (discord && result.blob.size > DISCORD_BYTES) { // still too big: once more, the rate cut by as much
@@ -465,6 +481,7 @@
             result = await pass(bitrate);
         }
         result.squeezed = squeezed;
+        result.smoothFailed = smoothFailed;
         result.discordBlurry = discord && discordRate(seconds) < DISCORD_MIN;
         result.overLimit = discord && result.blob.size > DISCORD_BYTES;
         return result;
@@ -472,7 +489,9 @@
         async function pass(bitrate) {
             const comp = new Composer(player, opts.layout, opts.scale, inputsOn);
             const cancelled = () => hooks.cancelled && hooks.cancelled();
-            const vcfg = await pickVideo(comp.outW, comp.outH, fps, bitrate, !!(acfg && acfg.mux === 'aac'), discord);
+            const outFps = smoothNet ? 60 : fps;
+            let smoothStats = null;
+            const vcfg = await pickVideo(comp.outW, comp.outH, outFps, bitrate, !!(acfg && acfg.mux === 'aac'), discord);
             if (!vcfg) {
                 throw new Error('This browser cannot encode video (no WebCodecs encoder). Try a recent Chrome, Edge or Safari on a computer.');
             }
@@ -486,7 +505,7 @@
             } });
             const muxer = new Mp4Muxer.Muxer({
                 target,
-                video: { codec: vcfg.mux, width: comp.outW, height: comp.outH, frameRate: fps },
+                video: { codec: vcfg.mux, width: comp.outW, height: comp.outH, frameRate: outFps },
                 audio: acfg ? { codec: acfg.mux, numberOfChannels: 2, sampleRate: AUDIO_RATE } : undefined,
                 fastStart: 'in-memory',
                 firstTimestampBehavior: 'cross-track-offset',
@@ -520,28 +539,41 @@
                 }
 
                 /* ---- picture ---- */
-                hooks.onStage && hooks.onStage('Converting the picture');
+                hooks.onStage && hooks.onStage('Converting the picture' + (smoothNote ? ' (' + smoothNote + ')' : ''));
                 venc = new VideoEncoder({
                     output: (chunk, meta) => { try { muxer.addVideoChunk(chunk, meta); } catch (e) { encError = encError || e; } },
                     error: (e) => { encError = e; },
                 });
                 venc.configure(vcfg.config);
                 player.reset();
-                const frameUs = 1e6 / fps;
+                const frameUs = smoothNet ? SMOOTH.REFRESH_US : 1e6 / fps;
                 const track = inputsOn ? new INPUTS.InputTrack() : null;
                 if (track) for (const rec of info.inputs) track.add(rec.t, rec.count, rec.payload);
                 const inLayout = inputsOn ? INPUTS.layout(comp.screensDesc()) : null;
                 let inState = null, inPatches = null, inKey = 0;
                 const allKeys = opts.quality === 'edit';
-                const keyEvery = Math.max(1, Math.round(fps * 2));
-                let lastYield = performance.now(), lastPreview = 0;
-                for (let k = 0; k < frames.length; k++) {
-                    if (cancelled()) throw abortError();
-                    const f = frames[k];
-                    await player.advanceToOff(f.off);
-                    player.render();
+                const keyEvery = Math.max(1, Math.round(outFps * 2));
+                let lastYield = performance.now(), lastPreview = 0, outIndex = 0, srcIndex = 0;
+
+                // a picture as the player had it: the screens' images (copied only when they changed) and when it is
+                const copies = [null, null], copyRev = [-1, -1];
+                const snapshot = (f) => {
+                    const images = [null, null], rev = [0, 0];
+                    for (let s = 0; s < 2; s++) {
+                        const img = player.images[s];
+                        if (!img) continue;
+                        if (copyRev[s] !== player.rev[s]) {
+                            copies[s] = new ImageData(new Uint8ClampedArray(img.data), img.width, img.height);
+                            copyRev[s] = player.rev[s];
+                        }
+                        images[s] = copies[s];
+                        rev[s] = player.rev[s];
+                    }
+                    return { images, rev, t: f.t, at: f.at };
+                };
+                const encodeSnap = async (sn) => {
                     if (track) {
-                        const st = track.at(f.at);
+                        const st = track.at(sn.at);
                         if (!INPUTS.same(st, inState)) {
                             inState = { ...st };
                             inKey++;
@@ -552,27 +584,90 @@
                             });
                         }
                     }
-                    comp.draw(player, inPatches, inKey);
-                    const vf = new VideoFrame(comp.canvas, { timestamp: Math.round(f.t), duration: Math.round(frameUs) });
-                    venc.encode(vf, { keyFrame: allKeys || k % keyEvery === 0 });
+                    comp.draw(sn, inPatches, inKey);
+                    const vf = new VideoFrame(comp.canvas, { timestamp: Math.round(sn.t), duration: Math.round(frameUs) });
+                    venc.encode(vf, { keyFrame: allKeys || outIndex % keyEvery === 0 });
+                    outIndex++;
                     vf.close();
                     if (encError) throw encError;
                     while (venc.encodeQueueSize > 8) {
                         await sleep(2);
                         if (encError) throw encError;
                     }
-                    await feedAudio(f.t / 1e6 + 0.3); // keep the sound about 300 ms ahead of the picture
+                    await feedAudio(sn.t / 1e6 + 0.3); // keep the sound about 300 ms ahead of the picture
+                };
+
+                // Smooth 60: between two pictures, one at every refresh of the console's screen (the network makes the
+                // top screen, or the bottom one of a bottom-screen recording, centred in 400 x 240; the other screen
+                // keeps what it had). A pause or a scene cut gets nothing made.
+                const sIdx = info.video[0].length ? 0 : 1;
+                const SW = 400, SH = ROWS;
+                const forNet = (sn) => { // the smoothed screen as 400 x 240 RGBA
+                    const img = sn.images[sIdx];
+                    if (img.width === SW) return img.data;
+                    const out = new Uint8ClampedArray(SW * SH * 4);
+                    for (let i = 3; i < out.length; i += 4) out[i] = 255;
+                    const x0 = Math.floor((SW - img.width) / 2);
+                    for (let y = 0; y < SH; y++) out.set(img.data.subarray(y * img.width * 4, (y + 1) * img.width * 4), (y * SW + x0) * 4);
+                    return out;
+                };
+                const fromNet = (rgba, width) => {
+                    if (width === SW) return new ImageData(new Uint8ClampedArray(rgba), SW, SH);
+                    const out = new Uint8ClampedArray(width * SH * 4), x0 = Math.floor((SW - width) / 2);
+                    for (let y = 0; y < SH; y++) out.set(rgba.subarray((y * SW + x0) * 4, (y * SW + x0 + width) * 4), y * width * 4);
+                    return new ImageData(out, width, SH);
+                };
+                let prev = null, made = 0, held = 0, cuts = 0, broken = null, interp = 0;
+                const work = new Uint8ClampedArray(SW * SH * 4);
+                const smoothStep = async (cur) => {
+                    if (prev) {
+                        await encodeSnap(prev);
+                        const gap = cur.t - prev.t;
+                        if (gap > SMOOTH.GAP_MAX_US) held++;
+                        else if (gap > SMOOTH.REFRESH_US * 1.5 && SMOOTH.diff(forNet(prev), forNet(cur), 0, 0, SW) > SMOOTH.CUT_DIFF) cuts++;
+                        else if (!broken) {
+                            const a = forNet(prev), b = forNet(cur), width = prev.images[sIdx].width;
+                            for (let T = prev.t + SMOOTH.REFRESH_US; T <= cur.t - SMOOTH.REFRESH_US / 2; T += SMOOTH.REFRESH_US) {
+                                if (cancelled()) throw abortError();
+                                work.set(a);
+                                try {
+                                    await smoothNet.between(a, b, (T - prev.t) / gap, 0, 0, work);
+                                } catch (e) {
+                                    broken = (e && e.message) || String(e);
+                                    break;
+                                }
+                                const images = prev.images.slice(), rev = prev.rev.slice();
+                                images[sIdx] = fromNet(work, width);
+                                rev[sIdx] = 1e9 + (interp++); // a picture of its own
+                                made++;
+                                await encodeSnap({ images, rev, t: Math.round(T), at: prev.at + (T - prev.t) });
+                            }
+                        }
+                    }
+                    prev = cur;
+                };
+
+                for (let k = 0; k < frames.length; k++) {
+                    if (cancelled()) throw abortError();
+                    const f = frames[k];
+                    await player.advanceToOff(f.off);
+                    player.render();
+                    if (smoothNet) await smoothStep(snapshot(f));
+                    else await encodeSnap({ images: player.images, rev: player.rev, t: f.t, at: f.at });
+                    srcIndex = k + 1;
                     const now = performance.now();
                     if (hooks.onPreview && now - lastPreview > 90) {
                         lastPreview = now;
                         hooks.onPreview(player, f.at);
                     }
                     if (now - lastYield > 40) {
-                        hooks.onProgress && hooks.onProgress(Math.min(1, 0.02 + 0.96 * ((k + 1) / frames.length)), { frame: k + 1, frames: frames.length, timeUs: f.t });
+                        hooks.onProgress && hooks.onProgress(Math.min(1, 0.02 + 0.96 * (srcIndex / frames.length)), { frame: srcIndex, frames: frames.length, timeUs: f.t, made });
                         await sleep(0);
                         lastYield = performance.now();
                     }
                 }
+                if (smoothNet && prev) await encodeSnap(prev);
+                smoothStats = smoothNet ? { made, held, cuts, broken, ep: smoothNet.ep } : null;
                 if (hooks.onPreview) hooks.onPreview(player, fromUs + clipUs);
                 hooks.onStage && hooks.onStage('Packing the MP4');
                 await feedAudio(Infinity);
@@ -596,8 +691,9 @@
                     inputsMissing: !!opts.inputs && !inputsOn,
                     width: comp.outW,
                     height: comp.outH,
-                    fps,
+                    fps: outFps,
                     frames: frames.length,
+                    smooth: smoothStats,
                     seconds,
                     bitrate,
                     decodeErrors: player.errors,

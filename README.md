@@ -23,11 +23,12 @@ These follow the page that 3DS Recorder serves itself, so the MP4s come out the 
 | Made for | Sharing, YouTube (higher bit rate), Editing (every frame a key frame), Discord (under 10 MB) |
 | Buttons | Draws the buttons being pressed (recordings from 3DS Recorder 1.6.0 on, with Record Buttons on) |
 | Sound | Like the console (treble cut), As recorded, None |
+| Smoothness | As recorded, or Smooth 60: the missing frames of a 60 fps game are made between the recorded ones (RIFE, running in your browser; the model downloads the first time) |
 | Your voice | For recordings made with the microphone on: voice volume, game volume under it, noise filter |
 
 Like the app's own MP4s, the video has a frame only when the picture changed, stamped with the time it changed, so the frame rate varies up to the recording's. The sound is placed the same way too. The frame times, pixels, sound and voice mix were checked sample for sample against the web converter in the 3DS Recorder repo (`web/r3d.js`, as of its 2.0.3). Records with a damaged time stamp are left out, as it does.
 
-Not included: its Smooth 60 (frame interpolation with a ~33 MB model) and its translations.
+Not included: its translations.
 
 ## Browser support
 
@@ -50,6 +51,7 @@ Opening `index.html` straight from disk will not work, because WebCodecs needs a
 - `js/inputs.js` draws the button-press overlay.
 - `js/convert.js` plans the frames, lays out the screens, resamples audio and encodes the MP4.
 - `js/app.js` is the page logic.
+- `js/smooth.js` and `smooth/` hold Smooth 60: the network (`rife417lite-400x240.onnx`) and onnxruntime-web 1.22.0. They load only when the option is used, with Subresource Integrity hashes. `smooth/` is about 33 MB; keep it when hosting.
 - `vendor/` holds mp4-muxer. `fonts/` holds the self-hosted typeface.
 
 ## Credits
