@@ -435,3 +435,6 @@ footer p { margin: 0; max-width: 52em; }
 .trim-row .key { flex: 1 1 120px; }
 .trim-range { font-variant-numeric: tabular-nums; font-weight: 700; color: var(--ink-2); white-space: nowrap; }
 .trim .actions button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.sublabel { margin: 12px 0 6px; font-size: 0.9rem; font-weight: 700; color: var(--ink-2); }
+#voiceMore.off { opacity: 0.4; pointer-events: none; }

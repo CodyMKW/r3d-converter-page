@@ -49,6 +49,7 @@
             hasBottom: info.video[1].length > 0,
             hasAudio: info.audio.length > 0 && h.audioRate > 0,
             hasInputs: !!(info.inputs && info.inputs.length),
+            hasVoice: !!(info.voice && info.voice.length),
             headerInputs: !!h.hasInputs,
             endUs: info.endUs,
             audioSeconds,
@@ -57,6 +58,7 @@
             fileSize: info.fileSize,
             dropped: info.end ? info.end.dropped : 0,
             cutOff: info.truncated,
+            damaged: info.damaged || 0,
             wholeConsole: /^0+$/.test(h.titleId),
             version: h.version,
             date,
@@ -283,27 +285,48 @@
      * @returns {{t:number, off:number}[]}
      */
     function buildSchedule(info, fps, inputsOn) {
+        const h = info.header;
+        const mainBits = h.mode === 5 || h.mainBottom ? 2 : 1; // the main screen: the bottom one alone or by main_screen=bottom
         const events = [];
-        for (let s = 0; s < 2; s++) for (const e of info.video[s]) events.push({ off: e.off, t: e.t, video: true });
+        for (let s = 0; s < 2; s++) for (const e of info.video[s]) events.push({ off: e.off, t: e.t, sc: s });
         if (inputsOn && INPUTS) {
             for (const rec of info.inputs) {
                 const tr = new INPUTS.InputTrack();
                 tr.add(rec.t, rec.count, rec.payload);
-                for (const smp of tr.list) events.push({ off: rec.off, t: smp.us, video: false });
+                for (const smp of tr.list) events.push({ off: rec.off, t: smp.us, sc: -1 });
             }
         }
         events.sort((a, b) => a.off - b.off); // the order of the file (stable: samples of one record stay in order)
-        const gap = 600000 / fps;
+        const frameUs = 1e6 / fps;
+        // The main screen sets the pace: a frame's time is its main screen's change, which it shares with the other
+        // screen's change up to 600 / fps ms after; the other screen alone waits up to a frame for the main one. A
+        // screen changing again sends its picture first. The buttons go with the next frame of the game and never
+        // send one out. (bits of `dirty`: 1 top, 2 bottom, 4 buttons)
         const out = [];
-        let dirty = true, dirtySince = 0, lastUs = 0, lastFrameUs = 0;
-        const emit = (off) => { out.push({ t: dirtySince, off }); lastFrameUs = dirtySince; dirty = false; };
+        let dirty = 4, dirtySince = 0, lastUs = 0, lastFrameUs = 0;
+        const emit = (off) => {
+            // a frame's time never goes back (the MP4 writer refuses it), 1 ms on at least, so no two frames share a time
+            const t = out.length && dirtySince < lastFrameUs + 1000 ? lastFrameUs + 1000 : dirtySince;
+            out.push({ t, off });
+            lastFrameUs = t;
+            dirty = 0;
+        };
         for (const ev of events) {
-            if (dirty && ev.t >= dirtySince + gap) emit(ev.off);
-            if (ev.video && ev.t > lastUs) lastUs = ev.t;
-            if (!dirty) { dirty = true; dirtySince = ev.t; }
+            if (ev.sc < 0) { // a button sample
+                if (!dirty) dirtySince = Math.max(ev.t, lastFrameUs + frameUs);
+                dirty |= 4;
+                continue;
+            }
+            const bit = 1 << ev.sc, mainRec = bit & mainBits, mainDirty = dirty & mainBits;
+            const wait = (dirty & mainBits ? 600000 : 1000000) / fps;
+            if (dirty && ((dirty & bit) || ((mainRec ? mainDirty : true) && ev.t >= dirtySince + wait))) emit(ev.off);
+            if (ev.t > lastUs) lastUs = ev.t;
+            if (mainRec ? !(dirty & mainBits) : !dirty) {
+                dirtySince = mainRec || !out.length || ev.t > lastFrameUs ? ev.t : lastFrameUs + frameUs; // (the other screen's change stored after a frame already out takes the next frame's time)
+            }
+            dirty |= bit;
         }
         if (dirty) emit(Infinity);
-        const frameUs = 1e6 / fps;
         const endUs = Math.max(lastUs, info.endUs || 0);
         if (out.length && endUs - frameUs > lastFrameUs + frameUs) out.push({ t: endUs - frameUs, off: Infinity }); // the last picture, held to the end
         return out;
@@ -385,7 +408,8 @@
     /**
      * @param {RecordingPlayer} player
      * @param {{layout:'auto'|'top'|'bottom'|'side', scale:1|2|3, quality:'normal'|'high'|'edit'|'discord',
-     *          sound:'console'|'raw'|'off', inputs:boolean, trim:{from:number,to:number}|null}} opts  trim in seconds
+     *          sound:'console'|'raw'|'off', inputs:boolean, mic?:number, game?:number, clean?:boolean,
+     *          trim:{from:number,to:number}|null}} opts  trim in seconds; mic / game: the voice's and the game's volume, percent
      * @param {{onStage?:Function, onProgress?:Function, onPreview?:Function, cancelled?:Function}} hooks
      */
     async function convert(player, opts, hooks) {
@@ -420,7 +444,9 @@
         if (acfg) {
             hooks.onStage && hooks.onStage('Mixing the sound');
             await sleep(0);
-            const placed = R3D.buildAudio(info.audio, info.header.audioRateMilli, fullUs, { eq: opts.sound === 'console' });
+            const placed = R3D.buildAudio(info.audio, info.header.audioRateMilli, fullUs, {
+                eq: opts.sound === 'console', voice: info.voice, mic: opts.mic, game: opts.game, clean: opts.clean,
+            });
             let pcm = placed.pcm;
             if (opts.trim) {
                 const hz = info.header.audioRate;

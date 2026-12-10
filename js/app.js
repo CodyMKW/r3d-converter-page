@@ -12,7 +12,7 @@
         blkActions: $('blkActions'), blkProgress: $('blkProgress'), blkResult: $('blkResult'), blkError: $('blkError'),
         fileName: $('fileName'), fileMeta: $('fileMeta'),
         fLength: $('fLength'), fDate: $('fDate'), fConsole: $('fConsole'), fScreens: $('fScreens'), fFps: $('fFps'), fSound: $('fSound'),
-        soundHelp: $('soundHelp'), qualityHelp: $('qualityHelp'), inputsHelp: $('inputsHelp'), estimate: $('estimate'),
+        voiceSet: $('voiceSet'), voiceMore: $('voiceMore'), soundHelp: $('soundHelp'), qualityHelp: $('qualityHelp'), inputsHelp: $('inputsHelp'), estimate: $('estimate'),
         trim: $('trim'), trimStart: $('trimStart'), trimEnd: $('trimEnd'), trimGo: $('trimGo'), trimRange: $('trimRange'),
         convert: $('convertBtn'), cancel: $('cancelBtn'), cancelRow: $('cancelRow'),
         progLabel: $('progLabel'), progText: $('progText'), meter: $('meter'), meterFill: $('meterFill'),
@@ -255,7 +255,9 @@
         els.inputsHelp.textContent = sum.hasInputs
             ? 'Shows the buttons being pressed, beside the bottom screen or in a corner.'
             : 'This recording has no button presses: it was made before 3DS Recorder 1.6.0, or with Record Buttons off.';
+        els.voiceSet.hidden = !sum.hasVoice;
         restoreOptions();
+        voiceRows();
 
         fillCodecTable();
         updateSupportUi();
@@ -305,17 +307,18 @@
         return {
             layout: checked('layout'), scale: +checked('scale'), quality: checked('quality'),
             inputs: checked('inputs') === '1', sound: checked('sound'), trim: null,
+            mic: +checked('mic'), game: +checked('game'), clean: checked('clean') !== '0',
         };
     }
 
     /** The choices are remembered in this browser (storage may be off: then the defaults). */
     function saveOptions() {
-        try { localStorage.setItem(SAVED, JSON.stringify({ layout: checked('layout'), scale: checked('scale'), quality: checked('quality'), inputs: checked('inputs'), sound: checked('sound') })); } catch (e) { /* not kept */ }
+        try { localStorage.setItem(SAVED, JSON.stringify({ layout: checked('layout'), scale: checked('scale'), quality: checked('quality'), inputs: checked('inputs'), sound: checked('sound'), mic: checked('mic'), game: checked('game'), clean: checked('clean') })); } catch (e) { /* not kept */ }
     }
     function restoreOptions() {
         let saved = {};
         try { saved = JSON.parse(localStorage.getItem(SAVED) || '{}') || {}; } catch (e) { /* defaults */ }
-        for (const name of ['layout', 'scale', 'quality', 'inputs', 'sound']) {
+        for (const name of ['layout', 'scale', 'quality', 'inputs', 'sound', 'mic', 'game', 'clean']) {
             const radios = [...document.querySelectorAll(`input[name="${name}"]`)];
             const want = radios.find((r) => r.value === String(saved[name]) && !r.disabled);
             const pick = want || radios.find((r) => r.defaultChecked && !r.disabled) || radios.find((r) => !r.disabled);
@@ -346,6 +349,7 @@
         if (sup && sup.video && sup.video !== 'H.264') {
             notes.push({ text: `This browser cannot encode H.264, so the video will be ${sup.video}. It plays in browsers and most modern players, but not everywhere.` });
         }
+        if (sum.damaged) notes.push({ text: `${sum.damaged} record${sum.damaged === 1 ? ' has' : 's have'} a damaged time stamp (the SD card or the copy). Sound, voice and buttons among them are left out; damaged frames are kept in place.` });
         if (sum.cutOff) notes.push({ text: 'This recording was cut off before it was closed properly (power loss, a full SD card, or a copy that stopped early). It will convert as far as it goes.' });
         if (sum.dropped > 0) notes.push({ text: `The recorder reports ${sum.dropped} dropped frame${sum.dropped === 1 ? '' : 's'}, so some moments may look choppy.` });
         if (sum.version > 6) notes.push({ text: `This file is from a newer 3DS Recorder (format version ${sum.version}) than this page was written for. It may not convert correctly.` });
@@ -378,7 +382,8 @@
         }
     }
 
-    els.blkOptions.addEventListener('change', () => { saveOptions(); updateSupportUi(); });
+    function voiceRows() { els.voiceMore.classList.toggle('off', checked('mic') === '0'); }
+    els.blkOptions.addEventListener('change', () => { saveOptions(); voiceRows(); updateSupportUi(); });
 
     /* ------------------------------------------------------------------------------------------ convert */
 

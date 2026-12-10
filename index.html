@@ -159,6 +159,32 @@
                     </div>
                     <p class="help" id="soundHelp">Like the console takes the edge off the treble, the way the app's own MP4s sound. As recorded leaves it as the 3DS mixed it.</p>
                 </fieldset>
+                <fieldset id="voiceSet" hidden>
+                    <legend>Your voice</legend>
+                    <div class="seg" role="radiogroup" aria-label="Voice volume">
+                        <label><input type="radio" name="mic" value="0"><span>Left out</span></label>
+                        <label><input type="radio" name="mic" value="50"><span>50%</span></label>
+                        <label><input type="radio" name="mic" value="100" checked><span>100%</span></label>
+                        <label><input type="radio" name="mic" value="150"><span>150%</span></label>
+                        <label><input type="radio" name="mic" value="200"><span>200%</span></label>
+                    </div>
+                    <div id="voiceMore">
+                        <p class="sublabel">Game sound under your voice</p>
+                        <div class="seg" role="radiogroup" aria-label="Game volume under the voice">
+                            <label><input type="radio" name="game" value="0"><span>0%</span></label>
+                            <label><input type="radio" name="game" value="10"><span>10%</span></label>
+                            <label><input type="radio" name="game" value="20" checked><span>20%</span></label>
+                            <label><input type="radio" name="game" value="50"><span>50%</span></label>
+                            <label><input type="radio" name="game" value="100"><span>100%</span></label>
+                        </div>
+                        <p class="sublabel">Noise filter</p>
+                        <div class="seg" role="radiogroup" aria-label="Noise filter">
+                            <label><input type="radio" name="clean" value="1" checked><span>On</span></label>
+                            <label><input type="radio" name="clean" value="0"><span>Off</span></label>
+                        </div>
+                    </div>
+                    <p class="help">This recording has the microphone. The voice is mixed into the game's sound the way the console does it; the noise filter takes out steady hiss and fan noise.</p>
+                </fieldset>
                 <p class="estimate" id="estimate"></p>
                 <p class="help">Need DNxHR for DaVinci Resolve, a lossless file or one file per screen? Try <a href="https://github.com/BolgarMaxym97/3ds-recorder/blob/main/docs/pc-converter.md">r3d2video for Windows</a>.</p>
             </form>

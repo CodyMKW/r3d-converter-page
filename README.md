@@ -23,8 +23,11 @@ These follow the page that 3DS Recorder serves itself, so the MP4s come out the 
 | Made for | Sharing, YouTube (higher bit rate), Editing (every frame a key frame), Discord (under 10 MB) |
 | Buttons | Draws the buttons being pressed (recordings from 3DS Recorder 1.6.0 on, with Record Buttons on) |
 | Sound | Like the console (treble cut), As recorded, None |
+| Your voice | For recordings made with the microphone on: voice volume, game volume under it, noise filter |
 
-Like the app's own MP4s, the video has a frame only when the picture changed, stamped with the time it changed, so the frame rate varies up to the recording's. The sound is placed the same way too. The frame times, pixels and sound were checked sample for sample against the web converter in the 3DS Recorder repo (`web/r3d.js`).
+Like the app's own MP4s, the video has a frame only when the picture changed, stamped with the time it changed, so the frame rate varies up to the recording's. The sound is placed the same way too. The frame times, pixels, sound and voice mix were checked sample for sample against the web converter in the 3DS Recorder repo (`web/r3d.js`, as of its 2.0.3). Records with a damaged time stamp are left out, as it does.
+
+Not included: its Smooth 60 (frame interpolation with a ~33 MB model) and its translations.
 
 ## Browser support
 
