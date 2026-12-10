@@ -388,6 +388,14 @@
 
     /* ---------------------------------------------------------------------------------------- convert */
 
+    /** 95 -> "2 min", 14100 -> "3 h 55 min" */
+    function formatLong(sec) {
+        sec = Math.max(1, Math.round(sec));
+        if (sec < 90) return sec + ' s';
+        const m = Math.round(sec / 60);
+        return m < 90 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min';
+    }
+
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
     function abortError() {
@@ -466,7 +474,7 @@
                 smoothNet = await SMOOTH.create(new URL('smooth/', root.location.href).href, hooks.log);
                 const ms = await smoothNet.speed();
                 const extra = Math.max(0, Math.round(seconds * 1e6 / SMOOTH.REFRESH_US - frames.length));
-                smoothNote = `smoothing: about ${formatDuration(Math.max(1, Math.round(extra * ms / 1000)))} on this computer (${smoothNet.ep === 'webgpu' ? 'graphics card' : 'processor, slow'})`;
+                smoothNote = `smoothing: ${extra.toLocaleString()} frames to make, about ${formatLong(extra * ms / 1000)} at the speed measured on this computer (${smoothNet.ep === 'webgpu' ? 'graphics card' : 'processor, slow'})`;
             } catch (e) {
                 smoothFailed = (e && e.message) || String(e);
             }
@@ -705,5 +713,5 @@
         }
     }
 
-    root.R3DConvert = { summarize, formatBytes, formatDuration, RecordingPlayer, Composer, layoutSize, targetBitrate, buildSchedule, cutSchedule, probe, convert, CODEC_INFO, QUALITY, DISCORD_BYTES, discordRate, DISCORD_MIN };
+    root.R3DConvert = { formatLong, summarize, formatBytes, formatDuration, RecordingPlayer, Composer, layoutSize, targetBitrate, buildSchedule, cutSchedule, probe, convert, CODEC_INFO, QUALITY, DISCORD_BYTES, discordRate, DISCORD_MIN };
 })(typeof self !== 'undefined' ? self : this);

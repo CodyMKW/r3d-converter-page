@@ -413,11 +413,16 @@
         led('busy');
         let result = null;
         try {
+            const startedAt = performance.now();
             result = await C.convert(state.player, opts, {
                 cancelled: () => state.cancel,
                 onStage: (s) => { els.progLabel.textContent = s; },
                 log: (m) => { try { console.debug(m); } catch (e) { /* no console */ } },
-                onProgress: (f, x) => setMeter(f, null, x && x.frames ? `${Math.round(f * 100)}%  (frame ${x.frame} of ${x.frames}${x.made ? ', ' + x.made.toLocaleString() + ' made between' : ''})` : undefined),
+                onProgress: (f, x) => {
+                    const secs = (performance.now() - startedAt) / 1000;
+                    const eta = f > 0.03 && secs > 8 ? ' · about ' + C.formatLong(secs * (1 - f) / f) + ' left' : '';
+                    setMeter(f, null, x && x.frames ? `${Math.round(f * 100)}%  (frame ${x.frame} of ${x.frames}${x.made ? ', ' + x.made.toLocaleString() + ' made between' : ''})${eta}` : undefined);
+                },
                 onPreview: (p, tUs) => { drawPreview(p); setScrub(Math.min(tUs / 1000, +els.scrubber.max)); },
             });
         } catch (e) {
